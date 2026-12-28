@@ -141,6 +141,15 @@ async function t(name, fn) {
     assert.ok(home.includes("/five9-alternative.html"));
   });
 
+  await t("referral terms page, links, sitemap", () => {
+    const page = fs.readFileSync("public/referral.html", "utf8");
+    for (const x of ["10%","first 3 subscription months","trial alone","$24.10","$72.30","$68.90","$206.70","December 28, 2026","No self-referrals","Limited program"]) assert.ok(page.includes(x), x);
+    assert.ok(!page.toLowerCase().includes("lives on your phone"));
+    const home = fs.readFileSync("public/index.html", "utf8");
+    assert.ok((home.match(/\/referral\.html/g) || []).length >= 3);
+    assert.ok(fs.readFileSync("public/sitemap.xml","utf8").includes("https://voxtheboxthecallingpilot.com/referral.html"));
+  });
+
   fs.unlinkSync(process.env.SQLITE_FILE);
   console.log("\n" + passed + " tests passed");
 })().catch((e) => { console.error(e); process.exit(1); });
