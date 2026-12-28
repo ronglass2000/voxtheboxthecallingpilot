@@ -196,6 +196,14 @@ async function t(name, fn) {
     assert.ok(fs.readFileSync("public/app.js", "utf8").includes('get("ref")'));
   });
 
+  await t("remember login email + show/hide password, password never in localStorage", () => {
+    const home = fs.readFileSync("public/index.html", "utf8");
+    const js = fs.readFileSync("public/app.js", "utf8");
+    for (const x of ["su-remember","owner-remember","Remember / save my login email","togglePassword('su-password'","togglePassword('owner-password'",'autocomplete="username"','autocomplete="current-password"',"👁"]) assert.ok(home.includes(x), x);
+    for (const x of ["vox_login_email","vox_owner_email","prefillRemembered","saveRememberedEmail"]) assert.ok(js.includes(x), x);
+    assert.ok(!/localStorage\.setItem\([^)]*password/i.test(js), "password must not be saved to localStorage");
+  });
+
   fs.unlinkSync(process.env.SQLITE_FILE);
   console.log("\n" + passed + " tests passed");
 })().catch((e) => { console.error(e); process.exit(1); });

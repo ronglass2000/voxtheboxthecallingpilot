@@ -88,9 +88,12 @@
     <div class="card">
       <h2>Sign up / Log in</h2>
       <p class="muted">Create your business account, then choose seats in Seats & Billing.</p>
-      <label>Business name <input id="su-business" placeholder="Your business"></label>
-      <label>Email <input id="su-email" placeholder="you@example.com"></label>
-      <label>Password (10+ characters) <input id="su-password" type="password"></label>
+      <form onsubmit="return false" autocomplete="on">
+      <label>Business name <input id="su-business" name="organization" autocomplete="organization" placeholder="Your business"></label>
+      <label>Email <input id="su-email" name="username" type="email" autocomplete="username" placeholder="you@example.com"></label>
+      <label>Password (10+ characters) <span class="pw-wrap"><input id="su-password" name="password" type="password" autocomplete="current-password"><button type="button" class="pw-eye" aria-label="Show password" aria-pressed="false" title="Show/hide password" onclick="togglePassword('su-password',this)">👁</button></span></label>
+      <label class="remember"><input id="su-remember" type="checkbox" onchange="rememberChanged('su')"> Remember / save my login email on this device</label>
+      </form>
       <label>Referral code (optional) <input id="su-referral" placeholder="VOX-NAME-1234"></label><p id="su-referral-msg" class="muted"></p>
       <button class="cta" onclick="signup()">Create account</button>
       <button class="secondary" onclick="login()">Log in</button>
@@ -319,8 +322,11 @@
   <section class="page" id="page-owner">
     <h2>Owner Console</h2><div class="card"><h3>Kill Switch — no payment</h3><label>Customer email <input id="kill-email"></label><button class="cta" onclick="killSwitch(true)">Kill / Suspend</button><button class="secondary" onclick="killSwitch(false)">Restore</button><p id="kill-msg"></p></div>
     <div class="card"><h3>Owner login</h3>
-      <label>Email <input id="owner-email" placeholder="Owner email"></label>
-      <label>Password <input id="owner-password" type="password"></label>
+      <form onsubmit="return false" autocomplete="on">
+      <label>Email <input id="owner-email" name="username" type="email" autocomplete="username" placeholder="Owner email"></label>
+      <label>Password <span class="pw-wrap"><input id="owner-password" name="password" type="password" autocomplete="current-password"><button type="button" class="pw-eye" aria-label="Show password" aria-pressed="false" title="Show/hide password" onclick="togglePassword('owner-password',this)">👁</button></span></label>
+      <label class="remember"><input id="owner-remember" type="checkbox" onchange="rememberChanged('owner')"> Remember / save my login email on this device</label>
+      </form>
       <button class="cta" onclick="ownerLogin()">Log in as owner</button><button class="secondary" onclick="ownerForgot()">Forgot password</button>
       <p id="owner-msg" class="muted"></p>
     </div>
@@ -355,6 +361,6 @@
   <span class="wordmark"><span class="r">Vox</span><span class="g">The</span><span class="r">Box</span><span class="g">Calling</span><span class="r">Pilot</span></span> — Smarter conversations. Greater results.<br>
   HIPAA / SOC 2 / SLA are roadmap items, not claims.<br><a href="/referral.html">Referral Program Terms</a>
 </footer>
-<script src="/app.js?v=5"></script>
+<script src="/app.js?v=6"></script>
 </body>
 </html>

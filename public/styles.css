@@ -67,3 +67,5 @@ footer { padding: 20px; border-top: 1px solid #333; color: var(--gray); font-siz
 .pill.active { background: var(--red); border-color: var(--red); }
 
 #call-popup>*{max-width:520px;margin:8px auto;background:#161616;border:2px solid var(--red);border-radius:12px;padding:12px}
+
+.pw-wrap{display:flex;gap:6px;align-items:center}.pw-wrap input{flex:1}.pw-eye{background:#222;color:#fff;border:1px solid #555;border-radius:8px;padding:8px 10px;cursor:pointer;font-size:16px;line-height:1}.remember{display:flex;gap:8px;align-items:center;cursor:pointer}.remember input{width:auto}

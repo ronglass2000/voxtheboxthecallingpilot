@@ -123,6 +123,22 @@ async function loadOrders() {
   } catch (e) { document.getElementById("orders-list").textContent = e.message; }
 }
 
+
+// --- Remember login email + show/hide password (password never saved here; browser password manager handles it) ---
+function togglePassword(id,btn){ var el=document.getElementById(id); if(!el) return; var show=el.type==="password"; el.type=show?"text":"password"; if(btn){ btn.setAttribute("aria-pressed",show?"true":"false"); btn.setAttribute("aria-label",show?"Hide password":"Show password"); btn.textContent=show?"🙈":"👁"; } el.focus(); }
+function rememberKey(prefix){ return prefix==="owner"?"vox_owner_email":"vox_login_email"; }
+function saveRememberedEmail(prefix){ try{ var box=document.getElementById(prefix+"-remember"); var email=document.getElementById(prefix==="owner"?"owner-email":"su-email"); if(box&&box.checked&&email&&email.value.trim()) localStorage.setItem(rememberKey(prefix),email.value.trim()); else localStorage.removeItem(rememberKey(prefix)); }catch(e){} }
+function rememberChanged(prefix){ saveRememberedEmail(prefix); }
+(function prefillRemembered(){
+  try{
+    [["su","su-email","su-remember","vox_login_email"],["owner","owner-email","owner-remember","vox_owner_email"]].forEach(function(x){
+      var saved=localStorage.getItem(x[3])||""; var email=document.getElementById(x[1]); var box=document.getElementById(x[2]);
+      if(saved&&email&&!email.value) email.value=saved;
+      if(box) box.checked=!!saved;
+    });
+  }catch(e){}
+})();
+
 // --- Auth ------------------------------------------------------------------
 async function signup() {
   try {
@@ -130,7 +146,7 @@ async function signup() {
       businessName: document.getElementById("su-business").value,
       email: document.getElementById("su-email").value,
       password: document.getElementById("su-password").value, referralCode: referralCodeValue("su-referral") }) });
-    document.getElementById("auth-msg").textContent = "Welcome, " + res.businessName + ". You are logged in."; hideVoxVideo();
+    saveRememberedEmail("su"); document.getElementById("auth-msg").textContent = "Welcome, " + res.businessName + ". You are logged in."; hideVoxVideo();
   } catch (e) { document.getElementById("auth-msg").textContent = e.message; }
 }
 async function login() {
@@ -138,7 +154,7 @@ async function login() {
     const res = await api("/api/auth/login", { method: "POST", body: JSON.stringify({
       email: document.getElementById("su-email").value,
       password: document.getElementById("su-password").value, referralCode: referralCodeValue("su-referral") }) });
-    document.getElementById("auth-msg").textContent = "Welcome back, " + res.businessName + "."; hideVoxVideo();
+    saveRememberedEmail("su"); document.getElementById("auth-msg").textContent = "Welcome back, " + res.businessName + "."; hideVoxVideo();
   } catch (e) { document.getElementById("auth-msg").textContent = e.message; }
 }
 async function logout() {
@@ -291,7 +307,7 @@ async function ownerLogin() {
     await api("/api/owner/login", { method: "POST", body: JSON.stringify({
       email: document.getElementById("owner-email").value,
       password: document.getElementById("owner-password").value }) });
-    document.getElementById("owner-msg").textContent = "Owner logged in.";
+    saveRememberedEmail("owner"); document.getElementById("owner-msg").textContent = "Owner logged in.";
   } catch (e) { document.getElementById("owner-msg").textContent = e.message; }
 }
 async function ownerSummary() {
