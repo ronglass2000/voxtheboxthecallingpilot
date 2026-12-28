@@ -25,6 +25,7 @@ const carrier = require("./carrier");
 const { carrierStatus } = carrier;
 const ai = require("./ai");
 const leadpages = require("./leadpages");
+const referral = billing; // referral logic lives in billing.js (Reverhost Dockerfile file list)
 
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || "").replace(/\/$/, "");
@@ -142,6 +143,22 @@ app.post("/webhooks/stripe", express.raw({ type: "application/json" }), async (r
         updateOrder: db.updateOrder,
       });
       if (subscriptionChange && customerId) await db.updateUserSubscription(customerId, subscriptionChange);
+      // Referral: only real subscription money counts. Trial checkout
+      // ($49+$56/agent) earns $0; its conversion invoice records month 1.
+      try {
+        const session = event.data.object || {};
+        const ord = session.id ? await db.findOrderBySessionId(session.id) : null;
+        if (ord && ord.kind === "subscription" && customerId && !(ord.details && ord.details.trialRun)) {
+          const user = await db.getUserById(customerId);
+          await referral.recordSubscriptionPayment(db, {
+            customerId, customerEmail: user && user.email,
+            amountCents: ord.details.amountCents,
+            interval: ord.details.billingPeriod === "yearly" ? "year" : "month",
+            sourceRef: "checkout:" + session.id,
+            paymentIntentId: typeof session.payment_intent === "string" ? session.payment_intent : null,
+          });
+        }
+      } catch (e) { console.warn("[vox] referral checkout record failed: " + e.message); }
       return res.json({ received: true });
     }
     if (event.type === "customer.subscription.updated" || event.type === "customer.subscription.deleted") {
@@ -156,6 +173,34 @@ app.post("/webhooks/stripe", express.raw({ type: "application/json" }), async (r
           stripeSubscriptionId: change.stripeSubscriptionId, stripeCustomerId: null,
         });
       }
+      return res.json({ received: true });
+    }
+    if (event.type === "invoice.paid" || event.type === "invoice.payment_succeeded") {
+      const invoice = event.data.object || {};
+      const sub = referral.invoiceSubscriptionAmount(invoice);
+      if (sub) {
+        let user = null;
+        if (invoice.subscription) {
+          const orders = await db.allOrders();
+          const match = orders.find((o) => o.stripeSubscriptionId === invoice.subscription);
+          if (match) user = await db.getUserById(match.customerId);
+        }
+        if (!user && invoice.customer_email) user = await db.findUserByEmail(String(invoice.customer_email).toLowerCase());
+        if (user) await referral.recordSubscriptionPayment(db, {
+          customerId: user.id, customerEmail: user.email,
+          amountCents: sub.amountCents, interval: sub.interval,
+          sourceRef: "invoice:" + invoice.id, stripeInvoiceId: invoice.id,
+          paymentIntentId: typeof invoice.payment_intent === "string" ? invoice.payment_intent : null,
+        });
+      }
+      return res.json({ received: true });
+    }
+    if (event.type === "charge.refunded") {
+      const charge = event.data.object || {};
+      await db.voidLedgerByPayment({
+        stripeInvoiceId: typeof charge.invoice === "string" ? charge.invoice : null,
+        paymentIntentId: typeof charge.payment_intent === "string" ? charge.payment_intent : null,
+      });
       return res.json({ received: true });
     }
     return res.json({ received: true, ignored: event.type });
@@ -261,18 +306,34 @@ app.get("/api/health", (req, res) => {
 app.get("/api/carrier", (req, res) => res.json(carrierStatus()));
 
 // --- customer auth --------------------------------------------------------
+app.get("/api/referral/validate", async (req, res) => {
+  const code = referral.normalizeCode(req.query.code);
+  if (!code) return res.json({ valid: false, error: "Enter a referral code." });
+  const row = await db.findReferralCode(code);
+  const check = referral.validateReferral(row, req.query.email);
+  res.json(check.ok ? { valid: true, code, referrerName: row.referrerName } : { valid: false, code, error: check.error });
+});
+
 app.post("/api/auth/signup", async (req, res) => {
-  const { businessName, email, password } = req.body || {};
+  const { businessName, email, password, referralCode } = req.body || {};
   if (!businessName || !email || !password) return res.status(400).json({ error: "Business name, email, and password are required." });
   if (String(password).length < 10) return res.status(400).json({ error: "Password must be at least 10 characters." });
   const existing = await db.findUserByEmail(String(email).toLowerCase());
   if (existing) return res.status(400).json({ error: "An account with that email already exists." });
+  let refRow = null;
+  const refCode = referral.normalizeCode(referralCode);
+  if (refCode) {
+    refRow = await db.findReferralCode(refCode);
+    const check = referral.validateReferral(refRow, String(email).toLowerCase());
+    if (!check.ok) return res.status(400).json({ error: check.error, code: check.code });
+  }
   const user = await db.createUser({
     businessName: String(businessName), email: String(email).toLowerCase(),
     passwordHash: hashPassword(String(password)),
   });
+  if (refRow) await db.createReferral({ code: refRow.code, referrerName: refRow.referrerName, referrerEmail: refRow.referrerEmail, referredCustomerId: user.id, referredEmail: user.email });
   res.setHeader("Set-Cookie", `vox_session=${encodeURIComponent(signCookie(user.id))}; HttpOnly; Path=/; SameSite=Lax`);
-  res.status(201).json(customerView(user));
+  res.status(201).json({ ...customerView(user), referralCode: refRow ? refRow.code : null });
   notify(
     "Vox: new signup — " + user.businessName,
     ["A new Vox account was just created.", "",
@@ -350,15 +411,25 @@ app.get("/api/billing/proration", (req, res) => {
 
 app.post("/api/billing/checkout/subscription", requireCustomer, async (req, res) => {
   try {
-    const { billingPeriod, agentCount, trialRun } = req.body || {};
+    const { billingPeriod, agentCount, trialRun, referralCode } = req.body || {};
     const total = billing.subscriptionTotal(billingPeriod, Number(agentCount));
+    // Referral locks before payment: existing lock wins, new code must validate.
+    let locked = await db.findReferralByCustomer(req.user.id);
+    const refCode = referral.normalizeCode(referralCode);
+    if (refCode && locked && locked.code !== refCode) return res.status(400).json({ error: "A different referral code (" + locked.code + ") is already locked to this account." });
+    if (refCode && !locked) {
+      const row = await db.findReferralCode(refCode);
+      const check = referral.validateReferral(row, req.user.email);
+      if (!check.ok) return res.status(400).json({ error: check.error, code: check.code });
+      locked = await db.createReferral({ code: row.code, referrerName: row.referrerName, referrerEmail: row.referrerEmail, referredCustomerId: req.user.id, referredEmail: req.user.email });
+    }
     const { order, checkoutUrl, sessionId } = await billing.createSubscriptionCheckout({
       customer: req.user, billingPeriod, agentCount: Number(agentCount), trialRun: Boolean(trialRun),
       baseUrl: PUBLIC_BASE_URL || ("http://localhost:" + PORT),
-      createOrder: db.createOrder,
+      createOrder: db.createOrder, referralCode: locked ? locked.code : null,
     });
     await db.updateOrder(order.id, { stripeSessionId: sessionId, updatedAt: new Date().toISOString() });
-    res.json({ order: orderView({ ...order, stripeSessionId: sessionId }), checkoutUrl, totalDollars: total });
+    res.json({ order: orderView({ ...order, stripeSessionId: sessionId }), checkoutUrl, totalDollars: total, referralCode: locked ? locked.code : null });
   } catch (err) {
     res.status(err.statusCode || 400).json({ error: err.message });
   }
@@ -613,6 +684,52 @@ app.post("/api/owner/orders/:id/release", requireOwner, async (req, res) => {
   const now = new Date().toISOString();
   const released = await db.updateOrder(order.id, { status: "released", releasedAt: now, updatedAt: now });
   res.json(orderView(released));
+});
+
+// --- owner referral codes + ledger ---------------------------------------
+app.post("/api/owner/referral-codes", requireOwner, async (req, res) => {
+  const { name, email, code } = req.body || {};
+  if (!name || !email || !/^\S+@\S+\.\S+$/.test(String(email))) return res.status(400).json({ error: "Referrer name and a valid email are required." });
+  let finalCode = referral.normalizeCode(code);
+  try {
+    if (finalCode) {
+      if (await db.findReferralCode(finalCode)) return res.status(400).json({ error: "That code already exists." });
+    } else {
+      for (let i = 0; i < 20 && !finalCode; i++) {
+        const candidate = referral.generateCode(name);
+        if (!(await db.findReferralCode(candidate))) finalCode = candidate;
+      }
+      if (!finalCode) return res.status(500).json({ error: "Could not generate a unique code. Try again." });
+    }
+    const row = await db.createReferralCode({ code: finalCode, referrerName: String(name).trim(), referrerEmail: String(email).trim().toLowerCase() });
+    res.status(201).json({ ...row, link: (PUBLIC_BASE_URL || "https://voxtheboxthecallingpilot.com") + "/?ref=" + row.code });
+  } catch (err) { res.status(400).json({ error: err.message }); }
+});
+
+app.get("/api/owner/referrals", requireOwner, async (req, res) => {
+  const [codes, referrals, ledger] = await Promise.all([db.listReferralCodes(), db.listReferrals(), db.listLedger()]);
+  const totals = { owedCents: 0, paidCents: 0, voidCents: 0 };
+  for (const e of ledger) {
+    if (e.status === "owed") totals.owedCents += e.owedCents;
+    else if (e.status === "paid") totals.paidCents += e.owedCents;
+    else if (e.status === "void") totals.voidCents += e.owedCents;
+  }
+  const base = PUBLIC_BASE_URL || "https://voxtheboxthecallingpilot.com";
+  res.json({ codes: codes.map((c) => ({ ...c, link: base + "/?ref=" + c.code })), referrals, ledger, totals });
+});
+
+app.post("/api/owner/referral-codes/:code/active", requireOwner, async (req, res) => {
+  const row = await db.setReferralCodeActive(referral.normalizeCode(req.params.code), Boolean((req.body || {}).active));
+  if (!row) return res.status(404).json({ error: "Code not found." });
+  res.json(row);
+});
+
+app.post("/api/owner/referral-ledger/:id/:action", requireOwner, async (req, res) => {
+  const status = req.params.action === "mark-paid" ? "paid" : req.params.action === "void" ? "void" : null;
+  if (!status) return res.status(400).json({ error: "Unknown action." });
+  const row = await db.updateLedgerStatus(req.params.id, status);
+  if (!row) return res.status(404).json({ error: "Ledger entry not found." });
+  res.json(row);
 });
 
 // --- billing result pages --------------------------------------------------

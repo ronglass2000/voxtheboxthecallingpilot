@@ -91,6 +91,7 @@
       <label>Business name <input id="su-business" placeholder="Your business"></label>
       <label>Email <input id="su-email" placeholder="you@example.com"></label>
       <label>Password (10+ characters) <input id="su-password" type="password"></label>
+      <label>Referral code (optional) <input id="su-referral" placeholder="VOX-NAME-1234"></label><p id="su-referral-msg" class="muted"></p>
       <button class="cta" onclick="signup()">Create account</button>
       <button class="secondary" onclick="login()">Log in</button>
       <button class="secondary" onclick="logout()">Log out</button>
@@ -185,6 +186,7 @@
       </label>
       <label>Agents <input id="bill-agents" type="number" min="1" max="500" value="5"></label>
       <label><input type="checkbox" id="autopay" checked> Autopay — charge my card automatically each month</label>
+      <label>Referral code (optional — locks before payment) <input id="bill-referral" placeholder="VOX-NAME-1234"></label>
       <p>Subscription: <span id="bill-sub">—</span></p><p>Agents: <span id="bill-agentcost">—</span></p><p class="price">Total: <span id="bill-total">—</span></p><p>Trial: <span id="bill-trial">—</span> · Remaining first month: <span id="bill-remain">—</span></p>
       <p class="muted">Created active logins are the billing record. Deactivate a seat and it stops counting, with prorated math: $112 ÷ days in month × days active.</p>
       <button class="cta" onclick="calcBilling()">Calculate</button>
@@ -325,6 +327,13 @@
     <div class="card"><h3>Summary</h3><button class="secondary" onclick="ownerSummary()">Refresh</button><div id="owner-summary"></div></div>
     <div class="card"><h3>Orders (owner release)</h3><button class="secondary" onclick="ownerOrders()">Refresh</button><div id="owner-orders"></div></div>
     <div class="card"><h3>Customers</h3><button class="secondary" onclick="ownerCustomers()">Refresh</button><div id="owner-customers"></div></div>
+    <div class="card"><h3>Referral codes + ledger (10% first 3 paid months)</h3>
+      <label>Referrer name <input id="ref-name" placeholder="John Smith"></label>
+      <label>Referrer email <input id="ref-email" placeholder="john@example.com"></label>
+      <button class="cta" onclick="ownerCreateReferralCode()">Create referral code</button>
+      <button class="secondary" onclick="ownerReferrals()">Refresh codes + ledger</button>
+      <p id="ref-msg" class="muted"></p><div id="owner-referrals"></div>
+    </div>
   </section>
 </main>
 
@@ -346,6 +355,6 @@
   <span class="wordmark"><span class="r">Vox</span><span class="g">The</span><span class="r">Box</span><span class="g">Calling</span><span class="r">Pilot</span></span> — Smarter conversations. Greater results.<br>
   HIPAA / SOC 2 / SLA are roadmap items, not claims.<br><a href="/referral.html">Referral Program Terms</a>
 </footer>
-<script src="/app.js?v=4"></script>
+<script src="/app.js?v=5"></script>
 </body>
 </html>

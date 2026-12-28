@@ -93,7 +93,7 @@ async function checkoutSub(trialRun) {
   try {
     const period = document.getElementById("bill-period").value;
     const agentCount = Number(document.getElementById("bill-agents").value) || 1;
-    const res = await api("/api/billing/checkout/subscription", { method: "POST", body: JSON.stringify({ billingPeriod: period, agentCount, trialRun: Boolean(trialRun) }) });
+    const res = await api("/api/billing/checkout/subscription", { method: "POST", body: JSON.stringify({ billingPeriod: period, agentCount, trialRun: Boolean(trialRun), referralCode: referralCodeValue("bill-referral") }) });
     const msg = document.getElementById("bill-msg");
     msg.textContent = "Checkout created. Total " + money(res.totalDollars) + ". ";
     if (res.checkoutUrl) {
@@ -129,7 +129,7 @@ async function signup() {
     const res = await api("/api/auth/signup", { method: "POST", body: JSON.stringify({
       businessName: document.getElementById("su-business").value,
       email: document.getElementById("su-email").value,
-      password: document.getElementById("su-password").value }) });
+      password: document.getElementById("su-password").value, referralCode: referralCodeValue("su-referral") }) });
     document.getElementById("auth-msg").textContent = "Welcome, " + res.businessName + ". You are logged in."; hideVoxVideo();
   } catch (e) { document.getElementById("auth-msg").textContent = e.message; }
 }
@@ -137,7 +137,7 @@ async function login() {
   try {
     const res = await api("/api/auth/login", { method: "POST", body: JSON.stringify({
       email: document.getElementById("su-email").value,
-      password: document.getElementById("su-password").value }) });
+      password: document.getElementById("su-password").value, referralCode: referralCodeValue("su-referral") }) });
     document.getElementById("auth-msg").textContent = "Welcome back, " + res.businessName + "."; hideVoxVideo();
   } catch (e) { document.getElementById("auth-msg").textContent = e.message; }
 }
@@ -342,3 +342,35 @@ async function killSwitch(on){ try{ const r=await api("/api/owner/kill-switch",{
 function ownerForgot(){ document.getElementById("owner-msg").textContent="Owner password reset: Reverhost > Vox > Environment > OWNER_PASSWORD > set new password > Save > Redeploy. Og runs you step-for-step."; }
 
 function callControl(x){alert(x+" ready on live call");}
+
+// --- Referrals: ?ref= capture, signup/checkout code, owner ledger ---
+(function captureRef(){
+  try{
+    var ref=new URLSearchParams(location.search).get("ref");
+    if(ref) localStorage.setItem("vox_ref", ref.trim().toUpperCase());
+    var saved=localStorage.getItem("vox_ref")||"";
+    ["su-referral","bill-referral"].forEach(function(id){var el=document.getElementById(id); if(el&&saved&&!el.value) el.value=saved;});
+    if(saved){ var m=document.getElementById("su-referral-msg"); if(m) m.textContent="Referral code "+saved+" will lock to your account at signup."; }
+  }catch(e){}
+})();
+function referralCodeValue(id){ var el=document.getElementById(id); var v=el?el.value.trim().toUpperCase():""; try{ if(!v) v=localStorage.getItem("vox_ref")||""; }catch(e){} return v||undefined; }
+async function ownerCreateReferralCode(){
+  try{
+    var r=await api("/api/owner/referral-codes",{method:"POST",body:JSON.stringify({name:document.getElementById("ref-name").value,email:document.getElementById("ref-email").value})});
+    document.getElementById("ref-msg").textContent="Code created: "+r.code+" — link: "+r.link;
+    ownerReferrals();
+  }catch(e){ document.getElementById("ref-msg").textContent=e.message; }
+}
+async function ownerReferrals(){
+  try{
+    var r=await api("/api/owner/referrals");
+    var html="<p><strong>Owed: $"+(r.totals.owedCents/100).toFixed(2)+" · Paid out: $"+(r.totals.paidCents/100).toFixed(2)+"</strong></p>";
+    html+="<h4>Codes</h4>"+(r.codes.length?r.codes.map(function(c){return "<p>"+esc(c.code)+" — "+esc(c.referrerName)+" ("+esc(c.referrerEmail)+") — "+(c.active?"active":"off")+"<br>"+esc(c.link)+"</p>";}).join(""):"<p class='muted'>No codes yet.</p>");
+    html+="<h4>Referred customers</h4>"+(r.referrals.length?r.referrals.map(function(x){return "<p>"+esc(x.code)+" → "+esc(x.referredEmail)+" — "+esc(x.status)+" — "+esc(String(x.createdAt).slice(0,10))+"</p>";}).join(""):"<p class='muted'>None yet.</p>");
+    html+="<h4>Ledger (month 1-3, 10%)</h4>"+(r.ledger.length?r.ledger.map(function(e){return "<p>"+esc(e.code)+" · "+esc(e.referredEmail)+" · month "+e.monthNumber+" · paid $"+(e.paidAmountCents/100).toFixed(2)+" · owes $"+(e.owedCents/100).toFixed(2)+" · "+esc(e.status)+(e.status==="owed"?" <button class='secondary' onclick=\"ownerLedgerAction('"+e.id+"','mark-paid')\">Mark paid</button> <button class='secondary' onclick=\"ownerLedgerAction('"+e.id+"','void')\">Void</button>":"")+"</p>";}).join(""):"<p class='muted'>No paid months yet. Trial alone earns $0.</p>");
+    document.getElementById("owner-referrals").innerHTML=html;
+  }catch(e){ document.getElementById("owner-referrals").textContent=e.message; }
+}
+async function ownerLedgerAction(id,action){
+  try{ await api("/api/owner/referral-ledger/"+id+"/"+action,{method:"POST",body:"{}"}); ownerReferrals(); }catch(e){ alert(e.message); }
+}

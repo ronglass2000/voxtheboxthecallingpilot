@@ -150,6 +150,52 @@ async function t(name, fn) {
     assert.ok(fs.readFileSync("public/sitemap.xml","utf8").includes("https://voxtheboxthecallingpilot.com/referral.html"));
   });
 
+  await t("referral math, trial $0, cap 3, self/invalid block", async () => {
+    const referral = billing;
+    assert.strictEqual(referral.owedCents(24100), 2410); // $241 -> $24.10
+    assert.strictEqual(referral.owedCents(68900), 6890); // $689 -> $68.90
+    assert.ok(/^VOX-JOHNSMITH-\d{4}$/.test(referral.generateCode("John Smith")));
+    // trial invoice: one-time trial fee + $0 recurring = earns nothing
+    assert.strictEqual(referral.invoiceSubscriptionAmount({ billing_reason: "subscription_create", amount_paid: 10500,
+      lines: { data: [{ amount: 10500 }, { amount: 0, price: { recurring: { interval: "month" } } }] } }), null);
+    // conversion invoice: recurring $241 counts, trial fee excluded
+    assert.deepStrictEqual(referral.invoiceSubscriptionAmount({ billing_reason: "subscription_cycle",
+      lines: { data: [{ amount: 4900 }, { amount: 24100, price: { recurring: { interval: "month" } } }] } }),
+      { amountCents: 24100, interval: "month" });
+
+    const code = await db.createReferralCode({ code: "VOX-JOHNSMITH-4821", referrerName: "John", referrerEmail: "john@example.com" });
+    assert.strictEqual(referral.validateReferral(code, "buyer@example.com").ok, true);
+    assert.strictEqual(referral.validateReferral(code, "john@example.com").code, "self_referral");
+    assert.strictEqual(referral.validateReferral(null, "buyer@example.com").code, "invalid_referral_code");
+    assert.strictEqual(referral.validateReferral({ ...code, active: false }, "buyer@example.com").ok, false);
+
+    const buyer = await db.createUser({ businessName: "Buyer Co", email: "buyer@example.com", passwordHash: "x" });
+    await db.createReferral({ code: code.code, referrerName: "John", referrerEmail: "john@example.com", referredCustomerId: buyer.id, referredEmail: buyer.email });
+    // trial payment alone: $0, nothing recorded
+    let r = await referral.recordSubscriptionPayment(db, { customerId: buyer.id, customerEmail: buyer.email, amountCents: 0, sourceRef: "invoice:trial" });
+    assert.strictEqual(r.recorded.length, 0);
+    for (let m = 1; m <= 3; m++) {
+      r = await referral.recordSubscriptionPayment(db, { customerId: buyer.id, customerEmail: buyer.email, amountCents: 24100, interval: "month", sourceRef: "invoice:m" + m, stripeInvoiceId: "in_m" + m });
+      assert.strictEqual(r.recorded.length, 1); assert.strictEqual(r.recorded[0].monthNumber, m); assert.strictEqual(r.recorded[0].owedCents, 2410);
+    }
+    // duplicate webhook + month 4: capped/idempotent
+    r = await referral.recordSubscriptionPayment(db, { customerId: buyer.id, customerEmail: buyer.email, amountCents: 24100, sourceRef: "invoice:m3" });
+    assert.strictEqual(r.reason, "already_recorded");
+    r = await referral.recordSubscriptionPayment(db, { customerId: buyer.id, customerEmail: buyer.email, amountCents: 24100, sourceRef: "invoice:m4" });
+    assert.strictEqual(r.reason, "cap_3_months_reached");
+    const ledger = await db.listLedger();
+    assert.strictEqual(ledger.filter((e) => e.status === "owed").reduce((a, e) => a + e.owedCents, 0), 7230);
+    // mark paid + refund void
+    await db.updateLedgerStatus(ledger[0].id, "paid");
+    assert.strictEqual((await db.listLedger()).find((e) => e.id === ledger[0].id).status, "paid");
+    await db.voidLedgerByPayment({ stripeInvoiceId: "in_m1" });
+    assert.strictEqual((await db.listLedger()).filter((e) => e.status === "void").length, 1);
+    // frontend boxes + owner UI present
+    const home = fs.readFileSync("public/index.html", "utf8");
+    for (const x of ["su-referral", "bill-referral", "Referral codes + ledger", "ownerCreateReferralCode"]) assert.ok(home.includes(x) || fs.readFileSync("public/app.js", "utf8").includes(x), x);
+    assert.ok(fs.readFileSync("public/app.js", "utf8").includes('get("ref")'));
+  });
+
   fs.unlinkSync(process.env.SQLITE_FILE);
   console.log("\n" + passed + " tests passed");
 })().catch((e) => { console.error(e); process.exit(1); });

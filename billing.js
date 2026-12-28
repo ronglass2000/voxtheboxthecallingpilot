@@ -44,6 +44,7 @@ const LEAD_POOL_PRICES = {
 };
 
 const MAX_AGENTS_PER_CHECKOUT = 500;
+const crypto = require("crypto");
 
 function subscriptionTotal(billingPeriod, agentCount) {
   const price = SUBSCRIPTION_PRICES[billingPeriod];
@@ -146,7 +147,7 @@ function checkoutBaseUrl(publicBaseUrl, port) {
   return "http://localhost:" + port;
 }
 
-async function createSubscriptionCheckout({ customer, billingPeriod, agentCount, baseUrl, createOrder, trialRun }) {
+async function createSubscriptionCheckout({ customer, billingPeriod, agentCount, baseUrl, createOrder, trialRun, referralCode }) {
   if (!billingConfigured) throw Object.assign(new Error(billingNotConfiguredMessage()), { statusCode: 503 });
   const totalCents = subscriptionTotal(billingPeriod, agentCount) * 100;
   const price = SUBSCRIPTION_PRICES[billingPeriod];
@@ -159,12 +160,12 @@ async function createSubscriptionCheckout({ customer, billingPeriod, agentCount,
       { price_data: { currency: "usd", product_data: { name: "VoxTheCallingPilot platform subscription" }, recurring: { interval }, unit_amount: price.base * 100 }, quantity: 1 },
       { price_data: { currency: "usd", product_data: { name: "VoxTheCallingPilot agent seat" }, recurring: { interval }, unit_amount: price.perAgent * 100 }, quantity: agentCount },
     ],
-    ...(trialRun ? { subscription_data: { trial_period_days: 3 } } : {}),
     success_url: baseUrl + "/billing/success?session_id={CHECKOUT_SESSION_ID}",
     cancel_url: baseUrl + "/billing/cancel",
-    metadata: { kind: "subscription", customerId: customer.id, billingPeriod, agentCount: String(agentCount), trialRun: trialRun ? "49_3day" : "none" },
+    metadata: { kind: "subscription", customerId: customer.id, billingPeriod, agentCount: String(agentCount), trialRun: trialRun ? "49_3day" : "none", referralCode: referralCode || "" },
+    subscription_data: { ...(trialRun ? { trial_period_days: 3 } : {}), metadata: { customerId: customer.id, referralCode: referralCode || "" } },
   });
-  const order = await createOrder({ customerId: customer.id, kind: "subscription", details: { billingPeriod, agentCount, amountCents: totalCents, trialRun: Boolean(trialRun), trialAmountCents: trialRun ? 4900 + 5600 * Number(agentCount) : 0 } });
+  const order = await createOrder({ customerId: customer.id, kind: "subscription", details: { billingPeriod, agentCount, amountCents: totalCents, trialRun: Boolean(trialRun), trialAmountCents: trialRun ? 4900 + 5600 * Number(agentCount) : 0, referralCode: referralCode || null } });
   return { order, checkoutUrl: session.url, sessionId: session.id };
 }
 
@@ -233,6 +234,103 @@ function applySubscriptionEvent(event) {
   return null;
 }
 
+// --- referral program (terms Dec 28 2026: 10% first 3 paid months) ---
+const REFERRAL_RATE = 0.10;
+const REFERRAL_MAX_MONTHS = 3;
+
+function normalizeCode(code) {
+  return String(code || "").trim().toUpperCase().replace(/\s+/g, "");
+}
+
+function generateCode(name) {
+  const base = String(name || "REFERRER").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 12) || "REFERRER";
+  const num = String(crypto.randomInt(1000, 10000));
+  return "VOX-" + base + "-" + num;
+}
+
+function owedCents(paidAmountCents) {
+  return Math.round(Number(paidAmountCents || 0) * REFERRAL_RATE);
+}
+
+// Validate a code for a would-be customer. Returns {ok} or {ok:false,error,code}
+function validateReferral(codeRow, customerEmail) {
+  if (!codeRow) return { ok: false, error: "That referral code is not valid.", code: "invalid_referral_code" };
+  if (!codeRow.active) return { ok: false, error: "That referral code is no longer active.", code: "inactive_referral_code" };
+  if (customerEmail && String(customerEmail).toLowerCase() === String(codeRow.referrerEmail || "").toLowerCase()) {
+    return { ok: false, error: "You cannot use your own referral code.", code: "self_referral" };
+  }
+  return { ok: true };
+}
+
+// Extract the subscription (recurring) amount from a Stripe invoice.
+// One-time lines (the $49+$56/agent trial fee) are excluded, so a trial
+// invoice earns $0. Returns {amountCents, interval} or null.
+function invoiceSubscriptionAmount(invoice) {
+  const lines = invoice && invoice.lines && Array.isArray(invoice.lines.data) ? invoice.lines.data : null;
+  if (lines && lines.length) {
+    let total = 0;
+    let interval = null;
+    for (const line of lines) {
+      const recurring = (line.price && line.price.recurring) || line.recurring || null;
+      const isRecurring = Boolean(recurring) || line.type === "subscription";
+      if (!isRecurring) continue;
+      // During a trial the recurring lines are $0; only count real money.
+      total += Number(line.amount || 0);
+      if (recurring && recurring.interval) interval = recurring.interval;
+      else if (line.period && line.period.end && line.period.start && line.period.end - line.period.start > 200 * 86400) interval = "year";
+      else if (!interval) interval = "month";
+    }
+    if (total <= 0) return null;
+    return { amountCents: total, interval: interval || "month" };
+  }
+  // No line detail: only trust renewal invoices (subscription_cycle);
+  // a create invoice without lines could be trial-fee only.
+  if (invoice && invoice.billing_reason === "subscription_cycle" && Number(invoice.amount_paid) > 0) {
+    return { amountCents: Number(invoice.amount_paid), interval: "month" };
+  }
+  return null;
+}
+
+// Record a paid subscription payment against the customer's locked
+// referral, capped at the first 3 months. Idempotent by sourceRef
+// (Stripe invoice id / checkout session id). Yearly payments are split
+// into monthly equivalents and cover months 1-3 at once.
+// Returns {recorded:[ledgerEntries], reason} — reason explains $0 cases.
+async function recordSubscriptionPayment(db, { customerId, customerEmail, amountCents, interval, sourceRef, stripeInvoiceId, paymentIntentId }) {
+  if (!amountCents || Number(amountCents) <= 0) return { recorded: [], reason: "no_subscription_payment" };
+  const referral = customerId ? await db.findReferralByCustomer(customerId) : null;
+  if (!referral) return { recorded: [], reason: "no_referral_locked" };
+  if (referral.status === "void") return { recorded: [], reason: "referral_void" };
+  if (customerEmail && referral.referrerEmail && String(customerEmail).toLowerCase() === String(referral.referrerEmail).toLowerCase()) {
+    return { recorded: [], reason: "self_referral" };
+  }
+  if (sourceRef && await db.findLedgerBySourceRef(sourceRef)) {
+    return { recorded: [], reason: "already_recorded" };
+  }
+  const existing = (await db.listLedgerForReferral(referral.id)).filter((e) => e.status !== "void");
+  const monthsUsed = existing.length;
+  if (monthsUsed >= REFERRAL_MAX_MONTHS) return { recorded: [], reason: "cap_3_months_reached" };
+
+  const monthsCovered = interval === "year" ? REFERRAL_MAX_MONTHS - monthsUsed : 1;
+  const perMonthCents = interval === "year" ? Math.round(Number(amountCents) / 12) : Number(amountCents);
+  const recorded = [];
+  for (let i = 0; i < monthsCovered; i++) {
+    const entry = await db.createLedgerEntry({
+      referralId: referral.id, code: referral.code,
+      referredCustomerId: referral.referredCustomerId, referredEmail: referral.referredEmail,
+      monthNumber: monthsUsed + i + 1,
+      paidAmountCents: perMonthCents, owedCents: owedCents(perMonthCents),
+      status: "owed",
+      sourceRef: i === 0 ? (sourceRef || null) : (sourceRef ? sourceRef + "#" + (i + 1) : null),
+      stripeInvoiceId: stripeInvoiceId || null, paymentIntentId: paymentIntentId || null,
+    });
+    recorded.push(entry);
+  }
+  if (referral.status === "pending") await db.updateReferralStatus(referral.id, "active");
+  return { recorded, reason: "recorded" };
+}
+
+
 module.exports = {
   SUBSCRIPTION_PRICES, LEAD_POOL_SIZES, LEAD_POOL_PRICES, MAX_AGENTS_PER_CHECKOUT,
   subscriptionTotal, leadPoolPrice, prorationOwedCents, prorationCreditCents,
@@ -241,4 +339,5 @@ module.exports = {
   billingNotConfiguredMessage, checkoutBaseUrl,
   createSubscriptionCheckout, createLeadPoolCheckout,
   verifyStripeWebhook, applyCheckoutCompleted, applySubscriptionEvent,
+  REFERRAL_RATE, REFERRAL_MAX_MONTHS, normalizeCode, generateCode, owedCents, validateReferral, invoiceSubscriptionAmount, recordSubscriptionPayment,
 };
