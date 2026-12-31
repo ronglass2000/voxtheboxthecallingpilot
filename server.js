@@ -577,6 +577,42 @@ app.post("/api/leads/import", requireCustomer, async (req, res) => {
   res.status(201).json({ imported: created.length, leads: created });
 });
 
+
+// --- Five9-parity basics: DNC, time-zone guard, redial, queues, reports ---
+const TZ_AREA_CODES = {
+  "America/New_York": "201 202 203 207 212 215 216 234 267 302 315 330 332 347 401 410 412 413 434 440 443 475 484 508 513 516 518 551 571 585 607 609 610 614 617 631 646 667 703 716 717 724 732 740 757 774 781 804 814 845 848 856 857 860 862 863 878 901 908 914 917 929 934 937 978 980 984".split(" "),
+  "America/Chicago": "205 210 214 217 218 224 228 251 256 262 281 309 312 314 319 320 337 346 361 402 405 409 414 430 469 479 501 504 507 512 515 563 573 580 601 608 612 618 620 630 636 651 660 662 682 708 713 715 726 737 773 779 785 815 816 817 830 832 847 870 872 901 903 913 915 920 936 940 952 956 972 979".split(" "),
+  "America/Denver": "303 307 385 406 435 505 575 605 719 720 801 970".split(" "),
+  "America/Phoenix": "480 520 602 623 928".split(" "),
+  "America/Los_Angeles": "206 209 213 253 279 310 323 341 360 408 415 424 425 442 458 503 509 510 530 541 559 562 564 619 626 628 650 657 661 669 702 707 714 725 747 760 775 805 818 831 858 909 916 925 949 951 971 503".split(" "),
+  "America/Anchorage": ["907"], "Pacific/Honolulu": ["808"],
+};
+const AREA_TZ = {}; for (const [tz,codes] of Object.entries(TZ_AREA_CODES)) for (const c of codes) if(!AREA_TZ[c]) AREA_TZ[c]=tz;
+function callingWindow(phone, at) {
+  const norm = db.normalizePhone(phone); const area = norm.slice(0,3); const tz = AREA_TZ[area] || null;
+  if (!tz) return { known:false, allowed:true, timeZone:null, localHour:null, note:"Time zone unknown for area code "+area+" — dial allowed, verify local time." };
+  const hour = Number(new Intl.DateTimeFormat("en-US",{timeZone:tz,hour:"numeric",hour12:false}).format(at||new Date())) % 24;
+  const allowed = hour >= 8 && hour < 21;
+  return { known:true, allowed, timeZone:tz, localHour:hour,
+    note: allowed ? "Inside 8am-9pm local calling window ("+tz+")." : "Outside 8am-9pm local calling window ("+tz+", local hour "+hour+")." };
+}
+const REDIAL_MINUTES = { "No Answer":240, "Busy":60, "Answering Machine":240, "Callback":1440,
+  "Scheduled Callback":1440, "Agent to Redial":60, "Left Message":1440 };
+function redialPlan(disposition, minutes) {
+  if (/do not call|add to dnc/i.test(disposition||"")) return { dnc:true };
+  const m = Number(minutes) || REDIAL_MINUTES[disposition] || null;
+  return m ? { callback:true, dueAt:new Date(Date.now()+m*60000).toISOString(), minutes:m } : {};
+}
+function csvCell(v){ return '"' + String(v==null?"":v).replace(/"/g,'""') + '"'; }
+function callReport(calls) {
+  const total=calls.length, answered=calls.filter(c=>(c.durationSeconds||0)>0||/answered|connected|completed/i.test(c.status||"")).length;
+  const talk=calls.reduce((a,c)=>a+(c.durationSeconds||0),0);
+  const byOutcome={}, byDirection={};
+  for(const c of calls){ if(c.outcome) byOutcome[c.outcome]=(byOutcome[c.outcome]||0)+1; byDirection[c.direction]=(byDirection[c.direction]||0)+1; }
+  return { totalCalls:total, answered, answerRate: total?Math.round(answered/total*1000)/10:0,
+    totalTalkSeconds:talk, avgHandleSeconds: answered?Math.round(talk/answered):0, byOutcome, byDirection };
+}
+
 // --- calls (real carrier calls) ---
 app.get("/api/calls", requireCustomer, async (req, res) => {
   res.json({ demo: false, carrier: carrierStatus(), calls: await db.listCalls(req.user.id) });
@@ -600,7 +636,113 @@ app.post("/api/calls/:id/disposition", requireCustomer, async (req, res) => {
   if (!disposition) return res.status(400).json({ error: "Disposition is required." });
   const call = await db.updateCallDisposition(req.user.id, req.params.id, disposition);
   if (!call) return res.status(404).json({ error: "Call not found." });
-  res.json({ ok: true, call, disposition });
+  const plan = redialPlan(disposition, (req.body || {}).redialMinutes);
+  const phone = call.direction === "inbound" || call.direction === "incoming" ? call.from : call.to;
+  let callback = null, dncAdded = false;
+  if (plan.dnc && phone) { await db.addDnc(req.user.id, { phone, reason: "disposition: " + disposition }); dncAdded = true; }
+  if (plan.callback && phone) callback = await db.addCallback(req.user.id,
+    { phone, name: call.name, reason: "redial: " + disposition, dueAt: plan.dueAt, callId: call.id });
+  res.json({ ok: true, call, disposition, dncAdded, callback });
+});
+
+// DNC list + scrub check
+app.get("/api/dnc", requireCustomer, async (req, res) => res.json({ dnc: await db.listDnc(req.user.id) }));
+app.post("/api/dnc", requireCustomer, async (req, res) => {
+  try { res.status(201).json(await db.addDnc(req.user.id, { phone: (req.body||{}).phone, reason: (req.body||{}).reason })); }
+  catch (e) { res.status(e.statusCode || 400).json({ error: e.message }); }
+});
+app.delete("/api/dnc/:id", requireCustomer, async (req, res) => res.json(await db.removeDnc(req.user.id, req.params.id)));
+app.get("/api/dnc/check", requireCustomer, async (req, res) => {
+  const phone = req.query.phone || "";
+  res.json({ phone, dnc: await db.isDnc(req.user.id, phone), callingWindow: callingWindow(phone) });
+});
+// Callback / redial list
+app.get("/api/callbacks", requireCustomer, async (req, res) => {
+  const callbacks = await db.listCallbacks(req.user.id); const now = Date.now();
+  res.json({ callbacks: callbacks.map(c => ({ ...c, due: c.status === "pending" && new Date(c.dueAt).getTime() <= now })) });
+});
+app.post("/api/callbacks", requireCustomer, async (req, res) => {
+  const b = req.body || {}; if (!b.phone) return res.status(400).json({ error: "Callback phone is required." });
+  res.status(201).json(await db.addCallback(req.user.id, b));
+});
+app.post("/api/callbacks/:id/:action", requireCustomer, async (req, res) => {
+  const status = req.params.action === "complete" ? "completed" : req.params.action === "cancel" ? "cancelled" : null;
+  if (!status) return res.status(400).json({ error: "Action must be complete or cancel." });
+  const cb = await db.updateCallback(req.user.id, req.params.id, status);
+  if (!cb) return res.status(404).json({ error: "Callback not found." });
+  res.json(cb);
+});
+// Queues + skills routing + virtual hold (callback instead of waiting)
+app.get("/api/queues", requireCustomer, async (req, res) => res.json({
+  queues: await db.listQueues(req.user.id), entries: await db.listQueueEntries(req.user.id),
+  agentSkills: await db.listAgentSkills(req.user.id) }));
+app.post("/api/queues", requireCustomer, async (req, res) => {
+  if (!(req.body||{}).name) return res.status(400).json({ error: "Queue name is required." });
+  res.status(201).json(await db.createQueue(req.user.id, req.body));
+});
+app.post("/api/queues/entries", requireCustomer, async (req, res) => {
+  const b = req.body || {}; if (!b.phone) return res.status(400).json({ error: "Caller phone is required." });
+  let callback = null;
+  if (b.virtualHold) callback = await db.addCallback(req.user.id,
+    { phone: b.phone, name: b.name, reason: "virtual hold callback", skill: b.skill,
+      dueAt: b.dueAt || new Date(Date.now() + 15*60000).toISOString() });
+  const entry = await db.addQueueEntry(req.user.id, { ...b,
+    status: b.virtualHold ? "waiting_callback" : "waiting", callbackId: callback ? callback.id : null });
+  res.status(201).json({ entry, callback, virtualHold: Boolean(b.virtualHold) });
+});
+app.post("/api/queues/entries/:id/assign-next", requireCustomer, async (req, res) => {
+  const entries = await db.listQueueEntries(req.user.id);
+  const entry = entries.find(e => e.id === req.params.id);
+  if (!entry) return res.status(404).json({ error: "Queue entry not found." });
+  const agents = (await db.listAgents(req.user.id)).filter(a => a.status === "active");
+  const skills = await db.listAgentSkills(req.user.id);
+  const ranked = agents.map(a => ({ agent: a,
+      level: entry.skill ? ((skills.find(s => s.agentId === a.id && s.skill === entry.skill) || {}).level || 0) : 1 }))
+    .filter(x => !entry.skill || x.level > 0).sort((x,y) => y.level - x.level);
+  if (!ranked.length) return res.status(409).json({ error: "No active agent with skill " + (entry.skill || "(any)") + " — caller stays queued / virtual-hold callback.", entry });
+  const updated = await db.updateQueueEntry(req.user.id, entry.id, { status: "assigned", assignedAgentId: ranked[0].agent.id });
+  res.json({ entry: updated, agent: ranked[0].agent, skillLevel: ranked[0].level });
+});
+app.post("/api/agents/:id/skills", requireCustomer, async (req, res) => {
+  const agent = await db.getAgent(req.user.id, req.params.id);
+  if (!agent) return res.status(404).json({ error: "Agent not found." });
+  if (!(req.body||{}).skill) return res.status(400).json({ error: "Skill is required." });
+  res.status(201).json(await db.setAgentSkill(req.user.id, agent.id, req.body.skill, req.body.level));
+});
+// Real reports + CSV export from the call log
+app.get("/api/reports", requireCustomer, async (req, res) => {
+  const calls = await db.listCalls(req.user.id);
+  res.json({ report: callReport(calls), callbacksPending: (await db.listCallbacks(req.user.id)).filter(c=>c.status==="pending").length,
+    queueWaiting: (await db.listQueueEntries(req.user.id)).filter(e=>/waiting/.test(e.status)).length,
+    dncCount: (await db.listDnc(req.user.id)).length });
+});
+app.get("/api/reports/calls.csv", requireCustomer, async (req, res) => {
+  const calls = await db.listCalls(req.user.id);
+  const rows = [["id","direction","from","to","name","status","duration_seconds","outcome","created_at"].join(",")]
+    .concat(calls.map(c => [c.id,c.direction,c.from,c.to,c.name,c.status,c.durationSeconds,c.outcome,c.createdAt].map(csvCell).join(",")));
+  res.setHeader("Content-Type", "text/csv");
+  res.setHeader("Content-Disposition", 'attachment; filename="vox-calls.csv"');
+  res.send(rows.join("\n") + "\n");
+});
+// Live call controls: Hold/Mute/Transfer/Conference + Listen/Whisper/Barge
+app.post("/api/calls/:id/control", requireCustomer, async (req, res) => {
+  try {
+    const b = req.body || {}; const action = String(b.action || "").toLowerCase();
+    const call = await db.getCall(req.user.id, req.params.id);
+    if (!call || !call.carrierCallId) return res.status(404).json({ error: "Live call not found — controls need a connected carrier call." });
+    if (action === "transfer") return res.json(await carrier.transferCall(call.carrierCallId, b.to));
+    if (action === "conference") return res.json({ ok: true, action, ...(await carrier.createConference(call.carrierCallId, "vox-" + call.id)) });
+    if (["hold","unhold","mute","unmute"].includes(action))
+      return res.json(await carrier.holdMuteCall(call.carrierCallId, action, b.conferenceId));
+    if (["listen","whisper","barge"].includes(action)) {
+      if (!b.supervisorPhone) return res.status(400).json({ error: "Supervisor phone is required — Vox calls the supervisor in, then joins " + action + "." });
+      const leg = await carrier.createOutboundCall({ to: b.supervisorPhone, customerId: req.user.id,
+        callId: db.newId("sup"), webhookUrl: PUBLIC_BASE_URL ? PUBLIC_BASE_URL + "/webhooks/telnyx" : undefined });
+      return res.json(await carrier.supervisorJoin(call.carrierCallId, action, leg.callControlId, b.conferenceId));
+    }
+    if (action === "hangup") { await carrier.callAction(call.carrierCallId, "hangup", {}); return res.json({ ok: true, action }); }
+    return res.status(400).json({ error: "Unknown control action: " + action });
+  } catch (err) { res.status(err.statusCode || 502).json({ error: err.message, honest: "Carrier did not confirm this control on a live call." }); }
 });
 
 // Recordings: supervisor side only, scoped to the logged-in customer.
@@ -638,6 +780,12 @@ app.post("/api/recordings/control", requireCustomer, async (req, res) => {
 app.post("/api/calls/outbound", requireCustomer, async (req, res) => {
   try {
     const { to, name, notes } = req.body || {};
+    if (!to) return res.status(400).json({ error: "A destination number (to) is required." });
+    if (await db.isDnc(req.user.id, to))
+      return res.status(403).json({ error: "Number is on your Do Not Call list — call blocked before dialing.", code: "dnc_blocked" });
+    const win = callingWindow(to);
+    if (!win.allowed && !(req.body || {}).overrideCallingHours)
+      return res.status(403).json({ error: win.note + " Call blocked; supervisor can override.", code: "outside_calling_hours", callingWindow: win });
     const callId = db.newId("call");
     const result = await carrier.createOutboundCall({
       to, customerId: req.user.id, callId,

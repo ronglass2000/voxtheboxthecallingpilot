@@ -139,7 +139,7 @@
       <label>Phone number <input id="dial-number" placeholder="+1 234 555 0100"></label>
       <label>Name (optional) <input id="dial-name" placeholder="Lead name"></label>
       <button class="cta" onclick="placeCall()">Place call</button>
-      <p id="dialer-msg" class="muted"></p>
+      <p id="dialer-msg" class="muted"></p><button class="secondary vox-sound-toggle" onclick="toggleVoxSound()">🔊 Call sounds on</button><p class="muted">Different sounds: incoming ring, outgoing dial, connected chime, disposition, hangup, AI-passed.</p>
     </div>
   </section>
 
@@ -250,7 +250,15 @@
   <!-- IVR -->
   <section class="page" id="page-ivr">
     <h2>IVR &amp; Queues</h2>
-    <div class="card"><p>IVR greeting: "Press 1 for sales, 2 for support." Queues route callers to available agents.</p></div>
+    <div class="card"><p>IVR greeting: "Press 1 for sales, 2 for support." Queues route by skill + priority to the best active agent. Virtual hold: caller gets a callback instead of waiting on the line. DNC numbers are blocked before dialing, and outbound calls respect the 8am–9pm local calling window.</p>
+    <label>Queue name <input id="queue-name" placeholder="Sales"></label>
+    <label>Skill <input id="queue-skill" placeholder="sales"></label>
+    <label>Priority (1 = first) <input id="queue-priority" type="number" value="5"></label>
+    <button class="cta" onclick="addQueue()">Add queue</button>
+    <label>Add Do Not Call number <input id="dnc-phone" placeholder="+1 234 555 0100"></label>
+    <button class="secondary" onclick="addDncNumber()">Add to DNC</button>
+    <button class="secondary" onclick="loadQueues()">Refresh queues / callbacks / DNC</button>
+    <div id="queues-list"></div><div id="callbacks-list"></div><div id="dnc-list"></div></div>
   </section>
 
   <!-- CRM -->
@@ -268,7 +276,10 @@
   <!-- ANALYTICS -->
   <section class="page" id="page-analytics">
     <h2>Analytics</h2>
-    <div class="card"><p>Answer rate, average handle time, and CSAT for your account.</p></div>
+    <div class="card"><p>Real reports from your call log: answer rate, average handle time, dispositions.</p>
+    <button class="cta" onclick="loadReports()">Load report</button>
+    <a class="secondary" href="/api/reports/calls.csv">Download call log CSV</a>
+    <div id="reports-list"></div></div>
   </section>
 
 
@@ -351,7 +362,7 @@
   <button class="secondary" onclick="endCall()">End</button>
   <button class="cta" onclick="initiateCallback()">Initiate Callback</button>
   <div><label>Agent state <select id="agent-state"><option>Ready Call</option><option>Ready VM</option><option>Ready Call & VM</option><option>Ready Text</option><option>Not Ready</option><option>After Call Work</option><option>Completing Call/Ticket</option><option>Consulting Supervisor</option><option>Outbound Calling</option><option>Break</option><option>Lunch/Meal</option><option>Meeting</option><option>Training</option><option>End of Shift</option><option>Other</option></select></label>
-  <button class="secondary" onclick="callControl('Station Check headset')">Station Check</button><button class="secondary" onclick="recordingControl('stop')">Stop Recording</button><button class="secondary" onclick="recordingControl('start')">Record</button><button class="secondary" onclick="callControl('Hold')">Hold</button><button class="secondary" onclick="callControl('Mute')">Mute</button><button class="secondary" onclick="callControl('Transfer')">Transfer</button><button class="secondary" onclick="callControl('Conference')">Conference</button>
+  <button class="secondary" onclick="callControl('Station Check headset')">Station Check</button><button class="secondary" onclick="recordingControl('stop')">Stop Recording</button><button class="secondary" onclick="recordingControl('start')">Record</button><button class="secondary" onclick="callControl('Hold')">Hold</button><button class="secondary" onclick="callControl('Mute')">Mute</button><button class="secondary" onclick="callControl('Transfer')">Transfer</button><button class="secondary" onclick="callControl('Conference')">Conference</button><button class="secondary" onclick="callControl('Unhold')">Unhold</button><button class="secondary" onclick="callControl('Unmute')">Unmute</button><button class="secondary vox-sound-toggle" onclick="toggleVoxSound()">🔊 Call sounds on</button>
   <label>Disposition <select id="disposition"><option>Sale</option><option>Scheduled Callback</option><option>Callback</option><option>No Answer</option><option>Busy</option><option>Answering Machine</option><option>Left Message</option><option>Not Interested</option><option>Wrong Number</option><option>Fax</option><option>Add to DNC List</option><option>Do Not Call</option><option>Agent to Redial</option><option>Disconnected</option><option>Language Barrier</option><option>Already Customer</option><option>Appointment Set</option><option>Transferred</option><option>System</option><option>No Disposition</option></select></label>
   <button class="cta" onclick="dispositionNext()">Disposition + Next Call</button></div>
 </div>
@@ -360,6 +371,6 @@
   <span class="wordmark"><span class="r">Vox</span><span class="g">The</span><span class="r">Box</span><span class="g">Calling</span><span class="r">Pilot</span></span> — Smarter conversations. Greater results.<br>
   HIPAA / SOC 2 / SLA are roadmap items, not claims.<br><a href="/referral.html">Referral Program Terms</a>
 </footer>
-<script src="/app.js?v=7"></script>
+<script src="/app.js?v=8"></script>
 </body>
 </html>

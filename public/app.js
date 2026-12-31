@@ -16,6 +16,39 @@ const LP_PRICES = {
 };
 let lpCategory = "Home Improvement";
 
+
+// --- Call sounds (Ron Dec 31): different sound each event, 100% ---
+// WebAudio tones, no audio files. Browsers block sound until the user
+// interacts, so the context unlocks on first click/tap/login.
+let voxAudioCtx=null, voxSoundMuted=false;
+try{ voxSoundMuted=localStorage.getItem("vox_sound_muted")==="1"; }catch(e){}
+function unlockVoxAudio(){ try{
+  if(!voxAudioCtx) voxAudioCtx=new (window.AudioContext||window.webkitAudioContext)();
+  if(voxAudioCtx.state==="suspended") voxAudioCtx.resume();
+}catch(e){} }
+document.addEventListener("pointerdown",unlockVoxAudio);
+document.addEventListener("keydown",unlockVoxAudio);
+function voxTone(freq,delay,dur,type,vol){ if(voxSoundMuted) return; unlockVoxAudio(); if(!voxAudioCtx) return;
+  const t=voxAudioCtx.currentTime+(delay||0),o=voxAudioCtx.createOscillator(),g=voxAudioCtx.createGain();
+  o.type=type||"sine"; o.frequency.value=freq; g.gain.setValueAtTime(vol||0.12,t);
+  g.gain.exponentialRampToValueAtTime(0.001,t+(dur||0.18)); o.connect(g); g.connect(voxAudioCtx.destination);
+  o.start(t); o.stop(t+(dur||0.18)+0.02); }
+function voxSound(kind){
+  if(kind==="incoming"){ voxTone(880,0,0.22,"sine",0.16); voxTone(1174,0.24,0.22,"sine",0.16); voxTone(880,0.52,0.22,"sine",0.16); voxTone(1174,0.76,0.3,"sine",0.16); }
+  else if(kind==="outgoing"){ voxTone(440,0,0.16,"triangle",0.1); voxTone(440,0.34,0.16,"triangle",0.1); }
+  else if(kind==="connected"){ voxTone(659,0,0.14,"sine",0.14); voxTone(988,0.15,0.24,"sine",0.14); }
+  else if(kind==="disposition"){ voxTone(784,0,0.12,"triangle",0.12); voxTone(1046,0.13,0.2,"triangle",0.12); }
+  else if(kind==="hangup"){ voxTone(523,0,0.16,"sine",0.12); voxTone(349,0.17,0.28,"sine",0.12); }
+  else if(kind==="ai-passed"){ [1318,1568,2093].forEach((f,i)=>voxTone(f,i*0.13,0.2,"square",0.06)); }
+  else if(kind==="blocked"){ voxTone(220,0,0.25,"sawtooth",0.07); }
+}
+function toggleVoxSound(){ voxSoundMuted=!voxSoundMuted;
+  try{ localStorage.setItem("vox_sound_muted",voxSoundMuted?"1":"0"); }catch(e){}
+  document.querySelectorAll(".vox-sound-toggle").forEach(b=>b.textContent=voxSoundMuted?"🔇 Call sounds off":"🔊 Call sounds on");
+  if(!voxSoundMuted) voxSound("connected"); }
+document.addEventListener("DOMContentLoaded",()=>document.querySelectorAll(".vox-sound-toggle")
+  .forEach(b=>b.textContent=voxSoundMuted?"🔇 Call sounds off":"🔊 Call sounds on"));
+
 function showPage(name) {
   document.querySelectorAll("section.page").forEach((s) => s.classList.remove("active"));
   const el = document.getElementById("page-" + name);
@@ -272,9 +305,9 @@ async function placeCall() {
   const msg = document.getElementById("dialer-msg");
   try {
     const res = await api("/api/calls/outbound", { method: "POST", body: JSON.stringify({ to: document.getElementById("dial-number").value, name: document.getElementById("dial-name").value }) });
-    window.lastDialed=document.getElementById("dial-number").value; window.lastDialedName=document.getElementById("dial-name").value; msg.textContent = "Call placed — auto-answer, no Answer tap. Disposition when done.";
+    window.lastDialed=document.getElementById("dial-number").value; window.lastDialedName=document.getElementById("dial-name").value; voxSound("outgoing"); msg.textContent = "Call placed — auto-answer, no Answer tap. Disposition when done.";
     showConnectedCall({ id: res.callId, name: window.lastDialedName, to: window.lastDialed, direction: "outbound", status: res.status });
-  } catch (e) { msg.textContent = e.message; }
+  } catch (e) { voxSound("blocked"); msg.textContent = e.message; }
 }
 function playGreeting() { const u = new SpeechSynthesisUtterance("Hello! Thanks for calling. How can I help you today?"); speechSynthesis.speak(u); }
 let timerId = null, seconds = 0;
@@ -287,13 +320,14 @@ function showConnectedCall(call){
   document.getElementById("popup-notes").textContent = call.notes || "Auto-answered and recording. Talk, then pick a disposition.";
   document.getElementById("popup-status").textContent = "Connected — auto-answered. No Answer tap needed.";
   document.getElementById("call-popup").style.display = "block"; startCallTimer();
+  voxSound(call.aiPassed ? "ai-passed" : (call.direction==="inbound"||call.direction==="incoming") ? "incoming" : "connected");
 }
 async function showCallPopup(){ try{ const res=await api("/api/calls/incoming-demo",{method:"POST"}); showConnectedCall({name:res.caller.name,notes:res.caller.notes,direction:"inbound"}); }catch(e){ showConnectedCall({name:"Caller",direction:"inbound"}); } }
 async function pollLiveCall(){ try{ const r=await api("/api/calls/live"); if(r.live && r.live.id!==shownLiveCallId && /connected|answered/i.test(r.live.status||"")) showConnectedCall(r.live); }catch(e){} }
 setInterval(pollLiveCall, 3000);
 async function recordingControl(action){ try{ if(!currentCallId) return alert("No live call yet."); const r=await api("/api/recordings/control",{method:"POST",body:JSON.stringify({callId:currentCallId,action})}); alert(r.ok?(action==="stop"?"Recording stopped.":"Recording started."):"Recording control not confirmed on live call yet."); }catch(e){ alert(e.message); } }
 function endCall() {
-  clearInterval(timerId);
+  voxSound("hangup"); clearInterval(timerId);
   document.getElementById("popup-timer").textContent = "00:00";
   document.getElementById("call-popup").style.display = "none";
 }
@@ -342,8 +376,14 @@ async function runQuality(){ try{ const r=await api("/api/quality",{method:"POST
 
 async function initiateCallback(){ const to=window.lastDialed||document.getElementById("dial-number").value; if(!to) return alert("No number to call back yet."); try{ const res=await api("/api/calls/outbound",{method:"POST",body:JSON.stringify({to,name:window.lastDialedName||""})}); alert("Callback initiated — "+(res.status||"initiated")); }catch(e){ alert(e.message); } }
 
-async function dispositionNext(){ const d=document.getElementById("disposition").value; try{ if(currentCallId) await api("/api/calls/"+currentCallId+"/disposition",{method:"POST",body:JSON.stringify({disposition:d})}); }catch(e){} currentCallId=null; endCall(); try{ const r=await api("/api/leads"); const lead=(r.leads||r||[])[0]; if(lead){ document.getElementById("dial-number").value=lead.phone||""; document.getElementById("dial-name").value=lead.name||""; await placeCall(); } else alert("Disposition saved: "+d+". No next lead."); }catch(e){ alert("Disposition: "+d); } }
-function supervisorAction(a){ alert("Supervisor "+a+" ready on live call."); }
+async function dispositionNext(){ voxSound("disposition"); const d=document.getElementById("disposition").value; try{ if(currentCallId) await api("/api/calls/"+currentCallId+"/disposition",{method:"POST",body:JSON.stringify({disposition:d})}); }catch(e){} currentCallId=null; endCall(); try{ const r=await api("/api/leads"); const lead=(r.leads||r||[])[0]; if(lead){ document.getElementById("dial-number").value=lead.phone||""; document.getElementById("dial-name").value=lead.name||""; await placeCall(); } else alert("Disposition saved: "+d+". No next lead."); }catch(e){ alert("Disposition: "+d); } }
+let voxConferenceId=null;
+async function callControlAction(action,extra){ if(!currentCallId) return alert("No live call yet — controls work on a connected call.");
+  try{ const r=await api("/api/calls/"+currentCallId+"/control",{method:"POST",body:JSON.stringify({action,conferenceId:voxConferenceId,...(extra||{})})});
+    if(r.conferenceId) voxConferenceId=r.conferenceId; alert(action+" confirmed on live call."); return r;
+  }catch(e){ alert(e.message); } }
+async function supervisorAction(a){ const phone=prompt("Supervisor phone Vox should call in for "+a+" (+1...):"); if(!phone) return;
+  await callControlAction(a,{supervisorPhone:phone}); }
 async function workforceForecast(){ try{ const r=await api("/api/calls"); const n=r.calls.length; document.getElementById("forecast-msg").textContent="Calls logged: "+n+". Suggested agents next shift: "+Math.max(1,Math.ceil(n/20))+"."; }catch(e){ document.getElementById("forecast-msg").textContent=e.message; } }
 
 async function aiDial(){ if(!document.getElementById("ai-dial").checked) return alert("Check AI Dial first."); try{ const r=await api("/api/leads"); const lead=(r.leads||r||[])[0]; if(!lead){document.getElementById("ai-dial-msg").textContent="No leads loaded.";return;} const res=await api("/api/calls/outbound",{method:"POST",body:JSON.stringify({to:lead.phone,name:lead.name})}); document.getElementById("ai-dial-msg").textContent="AI Dial calling leads, hot call passes to supervisor if no agents — "+(lead.name||lead.phone)+" — "+(res.status||"initiated"); }catch(e){ document.getElementById("ai-dial-msg").textContent=e.message; } }
@@ -354,7 +394,10 @@ async function killSwitch(on){ try{ const r=await api("/api/owner/kill-switch",{
 
 function ownerForgot(){ document.getElementById("owner-msg").textContent="Owner password reset: Reverhost > Vox > Environment > OWNER_PASSWORD > set new password > Save > Redeploy. Og runs you step-for-step."; }
 
-function callControl(x){alert(x+" ready on live call");}
+async function callControl(x){ const a=String(x).toLowerCase();
+  if(a==="transfer"){ const to=prompt("Transfer to number (+1...):"); if(to) await callControlAction("transfer",{to}); return; }
+  if(a.startsWith("station")){ voxSound("connected"); alert("Station check: headset/sound OK — connected chime played."); return; }
+  await callControlAction(a); }
 
 // --- Referrals: ?ref= capture, signup/checkout code, owner ledger ---
 (function captureRef(){
@@ -387,3 +430,23 @@ async function ownerReferrals(){
 async function ownerLedgerAction(id,action){
   try{ await api("/api/owner/referral-ledger/"+id+"/"+action,{method:"POST",body:"{}"}); ownerReferrals(); }catch(e){ alert(e.message); }
 }
+
+async function loadReports(){ try{ const r=await api("/api/reports"); const x=r.report;
+  document.getElementById("reports-list").innerHTML="<p>Total calls: "+x.totalCalls+" · Answered: "+x.answered+
+  " · Answer rate: "+x.answerRate+"% · Avg handle: "+x.avgHandleSeconds+"s · Talk: "+x.totalTalkSeconds+"s</p>"+
+  "<p>Dispositions: "+esc(JSON.stringify(x.byOutcome))+"</p><p>Callbacks pending: "+r.callbacksPending+
+  " · Queue waiting: "+r.queueWaiting+" · DNC numbers: "+r.dncCount+"</p>";
+ }catch(e){ document.getElementById("reports-list").textContent=e.message; } }
+async function loadQueues(){ try{ const r=await api("/api/queues");
+  document.getElementById("queues-list").innerHTML=
+   "<h4>Queues</h4>"+(r.queues.length?r.queues.map(q=>"<p>"+esc(q.name)+" — skill "+esc(q.skill||"any")+" — priority "+q.priority+(q.virtualHold?" — virtual hold callback on":"")+"</p>").join(""):"<p class='muted'>No queues yet.</p>")+
+   "<h4>Waiting / virtual hold</h4>"+(r.entries.length?r.entries.map(e=>"<p>"+esc(e.name||e.phone||"Caller")+" — "+esc(e.status)+" — skill "+esc(e.skill||"any")+" <button class='secondary' onclick=\"assignQueueEntry('"+e.id+"')\">Assign best agent</button></p>").join(""):"<p class='muted'>Nobody waiting.</p>");
+  const c=await api("/api/callbacks");
+  document.getElementById("callbacks-list").innerHTML="<h4>Callback / redial list</h4>"+(c.callbacks.length?c.callbacks.map(x=>"<p>"+esc(x.name||x.phone)+" — "+esc(x.reason)+" — due "+esc(String(x.dueAt).slice(0,16).replace("T"," "))+" — "+esc(x.status)+(x.due?" — DUE NOW":"")+"</p>").join(""):"<p class='muted'>No callbacks.</p>");
+  const d=await api("/api/dnc");
+  document.getElementById("dnc-list").innerHTML="<h4>Do Not Call list ("+d.dnc.length+") — blocked before dialing</h4>"+d.dnc.map(x=>"<p>"+esc(x.phone)+" — "+esc(x.reason||"")+"</p>").join("");
+ }catch(e){ document.getElementById("queues-list").textContent=e.message; } }
+async function assignQueueEntry(id){ try{ const r=await api("/api/queues/entries/"+id+"/assign-next",{method:"POST",body:"{}"});
+  alert("Assigned to "+r.agent.name+" (skill level "+r.skillLevel+")."); loadQueues(); }catch(e){ alert(e.message); } }
+async function addQueue(){ try{ await api("/api/queues",{method:"POST",body:JSON.stringify({name:document.getElementById("queue-name").value,skill:document.getElementById("queue-skill").value,priority:Number(document.getElementById("queue-priority").value)||5,virtualHold:true})}); loadQueues(); }catch(e){ alert(e.message); } }
+async function addDncNumber(){ try{ await api("/api/dnc",{method:"POST",body:JSON.stringify({phone:document.getElementById("dnc-phone").value,reason:"manual"})}); loadQueues(); }catch(e){ alert(e.message); } }

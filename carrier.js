@@ -163,7 +163,54 @@ async function stopRecording(callControlId, fetchImpl, env) {
     { method:"POST", body:{} }, fetchImpl || fetch, env || process.env); return { ok:true }; }
   catch (e) { return { ok:false, error:e.message }; }
 }
-module.exports = { answerInbound, startRecording, stopRecording,
+
+// Call controls via Telnyx. Transfer/bridge/enqueue are per-leg actions.
+// Hold/mute exist on conference participants, so Vox converts the leg
+// to a conference first, then holds/mutes that participant. Listen /
+// whisper / barge join a supervisor leg to that conference with
+// supervisor_role. Honest errors bubble up — no fake success.
+async function callAction(callControlId, action, body, fetchImpl, env) {
+  if (!callControlId) throw Object.assign(new Error("Live call not found."), { statusCode: 404 });
+  return telnyxRequest("/calls/" + encodeURIComponent(callControlId) + "/actions/" + action,
+    { method: "POST", body: body || {} }, fetchImpl || fetch, env || process.env);
+}
+async function createConference(callControlId, name, fetchImpl, env) {
+  const data = await telnyxRequest("/conferences", { method: "POST",
+    body: { call_control_id: callControlId, name: name || ("vox-" + callControlId), start_conference_on_create: true } },
+    fetchImpl || fetch, env || process.env);
+  const c = data.data || {};
+  return { conferenceId: c.id || c.conference_id || null, name: c.name || name || null };
+}
+async function conferenceAction(conferenceId, action, body, fetchImpl, env) {
+  if (!conferenceId) throw Object.assign(new Error("Conference not started yet."), { statusCode: 409 });
+  return telnyxRequest("/conferences/" + encodeURIComponent(conferenceId) + "/actions/" + action,
+    { method: "POST", body: body || {} }, fetchImpl || fetch, env || process.env);
+}
+async function transferCall(callControlId, to, fetchImpl, env) {
+  if (!to) throw Object.assign(new Error("Transfer destination number is required."), { statusCode: 400 });
+  await callAction(callControlId, "transfer", { to: String(to) }, fetchImpl, env);
+  return { ok: true, action: "transfer", to: String(to) };
+}
+async function holdMuteCall(callControlId, action, conferenceId, fetchImpl, env) {
+  let confId = conferenceId || null;
+  if (!confId) confId = (await createConference(callControlId, "vox-" + callControlId, fetchImpl, env)).conferenceId;
+  await conferenceAction(confId, action, { call_control_ids: [callControlId] }, fetchImpl, env);
+  return { ok: true, action, conferenceId: confId };
+}
+const SUPERVISOR_ROLES = { listen: "monitor", whisper: "whisper", barge: "barge" };
+async function supervisorJoin(callControlId, mode, supervisorCallControlId, conferenceId, fetchImpl, env) {
+  const role = SUPERVISOR_ROLES[mode];
+  if (!role) throw Object.assign(new Error("Supervisor mode must be listen, whisper, or barge."), { statusCode: 400 });
+  if (!supervisorCallControlId) throw Object.assign(new Error("Supervisor phone leg is required — supervisor must be called in first."), { statusCode: 400 });
+  let confId = conferenceId || null;
+  if (!confId) confId = (await createConference(callControlId, "vox-" + callControlId, fetchImpl, env)).conferenceId;
+  const body = { call_control_id: supervisorCallControlId, supervisor_role: role,
+    mute: mode === "listen", whisper_call_control_ids: mode === "whisper" ? [callControlId] : undefined };
+  await conferenceAction(confId, "join", body, fetchImpl, env);
+  return { ok: true, action: mode, supervisorRole: role, conferenceId: confId };
+}
+
+module.exports = { answerInbound, startRecording, stopRecording, callAction, createConference, conferenceAction, transferCall, holdMuteCall, supervisorJoin, SUPERVISOR_ROLES,
   carrierConfig, carrierConfigured, carrierStatus,
   createOutboundCall, getCallStatus, verifyTelnyxWebhook, parseCallEvent,
 };

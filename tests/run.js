@@ -233,6 +233,61 @@ async function t(name, fn) {
     assert.ok(srv.includes("/api/recordings/:id/download") && !srv.includes("/api/owner/recordings"), "owner has no recording route");
   });
 
+
+  await t("five9 parity: DNC scrub, callbacks/redial, queues/skills/virtual hold", async () => {
+    const u2 = await db.createUser({ businessName:"Parity Co", email:"parity@example.com", passwordHash:"x" });
+    await db.addDnc(u2.id, { phone:"+1 (212) 555-0100", reason:"manual" });
+    assert.strictEqual(await db.isDnc(u2.id, "2125550100"), true);
+    assert.strictEqual(await db.isDnc(u2.id, "+12125550101"), false);
+    assert.strictEqual((await db.listDnc(u2.id)).length, 1);
+    const cb = await db.addCallback(u2.id, { phone:"+12125550102", reason:"redial: No Answer", dueAt:new Date(Date.now()+240*60000).toISOString() });
+    assert.strictEqual(cb.status, "pending");
+    assert.strictEqual((await db.updateCallback(u2.id, cb.id, "completed")).status, "completed");
+    const q = await db.createQueue(u2.id, { name:"Sales", skill:"sales", priority:1, virtualHold:true });
+    assert.strictEqual(q.virtualHold, true);
+    const agent = await db.createAgent(u2.id, { name:"Closer", email:"closer@example.com" });
+    await db.setAgentSkill(u2.id, agent.id, "sales", 5);
+    assert.strictEqual((await db.listAgentSkills(u2.id))[0].level, 5);
+    const vhCb = await db.addCallback(u2.id, { phone:"+12125550103", reason:"virtual hold callback" });
+    const entry = await db.addQueueEntry(u2.id, { queueId:q.id, phone:"+12125550103", skill:"sales", priority:1, status:"waiting_callback", callbackId:vhCb.id });
+    assert.strictEqual(entry.status, "waiting_callback");
+    assert.strictEqual((await db.updateQueueEntry(u2.id, entry.id, { status:"assigned", assignedAgentId:agent.id })).assignedAgentId, agent.id);
+    // other customer sees none of it
+    assert.strictEqual((await db.listDnc(user.id)).length, 0);
+    assert.strictEqual((await db.listQueues(user.id)).length, 0);
+  });
+
+  await t("five9 parity: carrier transfer/conference/hold/mute/supervisor roles (mock)", async () => {
+    const env = { TELNYX_API_KEY:"k", TELNYX_CONNECTION_ID:"conn1", TELNYX_FROM_NUMBER:"+15550002222" };
+    const seen = [];
+    const mock = async (url, opts) => { seen.push({url, body:JSON.parse(opts.body||"{}")});
+      return { ok:true, json: async () => ({ data:{ id:"conf1", name:"vox-cc1" } }) }; };
+    assert.strictEqual((await carrier.transferCall("cc1", "+12125550109", mock, env)).ok, true);
+    assert.ok(seen[0].url.endsWith("/actions/transfer") && seen[0].body.to === "+12125550109");
+    const hold = await carrier.holdMuteCall("cc1", "hold", null, mock, env);
+    assert.strictEqual(hold.conferenceId, "conf1");
+    assert.ok(seen.some(x => x.url.endsWith("/conferences")));
+    assert.ok(seen.some(x => x.url.endsWith("/actions/hold") && x.body.call_control_ids[0] === "cc1"));
+    const mute = await carrier.holdMuteCall("cc1", "mute", "conf1", mock, env);
+    assert.strictEqual(mute.action, "mute");
+    for (const [mode, role] of [["listen","monitor"],["whisper","whisper"],["barge","barge"]]) {
+      const r = await carrier.supervisorJoin("cc1", mode, "sup1", "conf1", mock, env);
+      assert.strictEqual(r.supervisorRole, role);
+    }
+    assert.ok(seen.some(x => x.url.endsWith("/actions/join") && x.body.supervisor_role === "whisper" && x.body.whisper_call_control_ids[0] === "cc1"));
+    await assert.rejects(() => carrier.transferCall("cc1", "", mock, env), /destination/);
+  });
+
+  await t("five9 parity: server guards/reports/sounds wired, no shell alerts", () => {
+    const srv = fs.readFileSync("server.js","utf8"), js = fs.readFileSync("public/app.js","utf8"), home = fs.readFileSync("public/index.html","utf8");
+    for (const x of ["/api/dnc/check","dnc_blocked","outside_calling_hours","callingWindow","redialPlan","/api/callbacks","/api/queues","virtual hold callback","assign-next","/api/reports","calls.csv","/control","supervisorPhone"]) assert.ok(srv.includes(x), x);
+    assert.ok(!js.includes('alert("Supervisor '), "supervisor shell alert gone");
+    assert.ok(!js.includes('" ready on live call")'), "callControl shell alert gone");
+    for (const x of ["voxSound","incoming","outgoing","connected","disposition","hangup","ai-passed","toggleVoxSound","vox_sound_muted","AudioContext","loadReports","loadQueues"]) assert.ok(js.includes(x), x);
+    for (const x of ["vox-sound-toggle","Download call log CSV","Do Not Call","Virtual hold","app.js?v=8"]) assert.ok(home.includes(x), x);
+    assert.ok(!srv.includes("/api/owner/recordings"), "owner still no recordings");
+  });
+
   fs.unlinkSync(process.env.SQLITE_FILE);
   console.log("\n" + passed + " tests passed");
 })().catch((e) => { console.error(e); process.exit(1); });

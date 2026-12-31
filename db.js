@@ -72,6 +72,28 @@ const TABLES_SQL = {
     referrer_name TEXT, referrer_email TEXT,
     referred_customer_id TEXT NOT NULL UNIQUE, referred_email TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL)`,
+  dnc_numbers: `CREATE TABLE IF NOT EXISTS dnc_numbers (
+    id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, phone_norm TEXT NOT NULL,
+    phone TEXT, reason TEXT, created_at TEXT NOT NULL,
+    UNIQUE (customer_id, phone_norm))`,
+  callbacks: `CREATE TABLE IF NOT EXISTS callbacks (
+    id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, phone TEXT, name TEXT,
+    reason TEXT, skill TEXT, due_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending', call_id TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+  queues: `CREATE TABLE IF NOT EXISTS queues (
+    id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, name TEXT NOT NULL,
+    skill TEXT, priority INTEGER NOT NULL DEFAULT 5,
+    virtual_hold INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL)`,
+  queue_entries: `CREATE TABLE IF NOT EXISTS queue_entries (
+    id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, queue_id TEXT,
+    phone TEXT, name TEXT, skill TEXT, priority INTEGER NOT NULL DEFAULT 5,
+    status TEXT NOT NULL DEFAULT 'waiting', assigned_agent_id TEXT,
+    callback_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+  agent_skills: `CREATE TABLE IF NOT EXISTS agent_skills (
+    id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+    skill TEXT NOT NULL, level INTEGER NOT NULL DEFAULT 1,
+    UNIQUE (customer_id, agent_id, skill))`,
   referral_ledger: `CREATE TABLE IF NOT EXISTS referral_ledger (
     id TEXT PRIMARY KEY, referral_id TEXT NOT NULL, code TEXT NOT NULL,
     referred_customer_id TEXT NOT NULL, referred_email TEXT NOT NULL,
@@ -530,6 +552,55 @@ async function getRecording(customerId,id){
   const row=usePostgres?(await pgQuery("SELECT * FROM recordings WHERE customer_id=$1 AND id=$2",[customerId,id])).rows[0]:sqlRow("SELECT * FROM recordings WHERE customer_id=? AND id=?",[customerId,id]);
   return toRecording(row);
 }
+
+// --- DNC / callbacks / queues / skills (Five9-parity basics) ---
+function normalizePhone(v){ let d=String(v||"").replace(/\D/g,""); if(d.length===11&&d.startsWith("1")) d=d.slice(1); return d; }
+async function addDnc(customerId,{phone,reason}){ const norm=normalizePhone(phone); if(norm.length<7) throw Object.assign(new Error("Valid phone required for DNC."),{statusCode:400});
+  const id=newId("dnc"),now=new Date().toISOString(),vals=[id,customerId,norm,String(phone),reason||"manual",now];
+  if(usePostgres) await pgQuery("INSERT INTO dnc_numbers (id,customer_id,phone_norm,phone,reason,created_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (customer_id,phone_norm) DO UPDATE SET reason=EXCLUDED.reason",vals);
+  else sqlRun("INSERT INTO dnc_numbers (id,customer_id,phone_norm,phone,reason,created_at) VALUES (?,?,?,?,?,?) ON CONFLICT(customer_id,phone_norm) DO UPDATE SET reason=excluded.reason",vals);
+  return {id,phone:String(phone),phoneNorm:norm,reason:reason||"manual",createdAt:now}; }
+async function listDnc(customerId){ const rows=usePostgres?(await pgQuery("SELECT * FROM dnc_numbers WHERE customer_id=$1 ORDER BY created_at DESC",[customerId])).rows:sqlRows("SELECT * FROM dnc_numbers WHERE customer_id=? ORDER BY created_at DESC",[customerId]);
+  return rows.map(r=>({id:r.id,phone:r.phone,phoneNorm:r.phone_norm,reason:r.reason,createdAt:r.created_at})); }
+async function isDnc(customerId,phone){ const norm=normalizePhone(phone); if(!norm) return false;
+  const row=usePostgres?(await pgQuery("SELECT id FROM dnc_numbers WHERE customer_id=$1 AND phone_norm=$2",[customerId,norm])).rows[0]:sqlRow("SELECT id FROM dnc_numbers WHERE customer_id=? AND phone_norm=?",[customerId,norm]); return Boolean(row); }
+async function removeDnc(customerId,id){ if(usePostgres) await pgQuery("DELETE FROM dnc_numbers WHERE customer_id=$1 AND id=$2",[customerId,id]); else sqlRun("DELETE FROM dnc_numbers WHERE customer_id=? AND id=?",[customerId,id]); return {ok:true,removed:id}; }
+function toCallback(r){return r?{id:r.id,phone:r.phone,name:r.name,reason:r.reason,skill:r.skill,dueAt:r.due_at,status:r.status,callId:r.call_id,createdAt:r.created_at}:null;}
+async function addCallback(customerId,{phone,name,reason,skill,dueAt,callId}){ const id=newId("cb"),now=new Date().toISOString();
+  const due=dueAt||new Date(Date.now()+3600000).toISOString(); const vals=[id,customerId,phone||null,name||null,reason||"callback",skill||null,due,"pending",callId||null,now,now];
+  if(usePostgres) await pgQuery("INSERT INTO callbacks (id,customer_id,phone,name,reason,skill,due_at,status,call_id,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",vals);
+  else sqlRun("INSERT INTO callbacks (id,customer_id,phone,name,reason,skill,due_at,status,call_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",vals);
+  return toCallback(usePostgres?(await pgQuery("SELECT * FROM callbacks WHERE id=$1",[id])).rows[0]:sqlRow("SELECT * FROM callbacks WHERE id=?",[id])); }
+async function listCallbacks(customerId){ const rows=usePostgres?(await pgQuery("SELECT * FROM callbacks WHERE customer_id=$1 ORDER BY due_at ASC LIMIT 500",[customerId])).rows:sqlRows("SELECT * FROM callbacks WHERE customer_id=? ORDER BY due_at ASC LIMIT 500",[customerId]); return rows.map(toCallback); }
+async function updateCallback(customerId,id,status){ const now=new Date().toISOString();
+  if(usePostgres) await pgQuery("UPDATE callbacks SET status=$1,updated_at=$2 WHERE customer_id=$3 AND id=$4",[status,now,customerId,id]);
+  else sqlRun("UPDATE callbacks SET status=?,updated_at=? WHERE customer_id=? AND id=?",[status,now,customerId,id]);
+  const row=usePostgres?(await pgQuery("SELECT * FROM callbacks WHERE customer_id=$1 AND id=$2",[customerId,id])).rows[0]:sqlRow("SELECT * FROM callbacks WHERE customer_id=? AND id=?",[customerId,id]); return toCallback(row); }
+function toQueue(r){return r?{id:r.id,name:r.name,skill:r.skill,priority:r.priority,virtualHold:r.virtual_hold===1||r.virtual_hold===true,createdAt:r.created_at}:null;}
+async function createQueue(customerId,{name,skill,priority,virtualHold}){ const id=newId("q"),now=new Date().toISOString();
+  const vals=[id,customerId,String(name||"General"),skill||null,Number(priority)||5,virtualHold===false?0:1,now];
+  if(usePostgres) await pgQuery("INSERT INTO queues (id,customer_id,name,skill,priority,virtual_hold,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",vals);
+  else sqlRun("INSERT INTO queues (id,customer_id,name,skill,priority,virtual_hold,created_at) VALUES (?,?,?,?,?,?,?)",vals);
+  return toQueue(usePostgres?(await pgQuery("SELECT * FROM queues WHERE id=$1",[id])).rows[0]:sqlRow("SELECT * FROM queues WHERE id=?",[id])); }
+async function listQueues(customerId){ const rows=usePostgres?(await pgQuery("SELECT * FROM queues WHERE customer_id=$1 ORDER BY priority ASC,created_at ASC",[customerId])).rows:sqlRows("SELECT * FROM queues WHERE customer_id=? ORDER BY priority ASC,created_at ASC",[customerId]); return rows.map(toQueue); }
+function toQueueEntry(r){return r?{id:r.id,queueId:r.queue_id,phone:r.phone,name:r.name,skill:r.skill,priority:r.priority,status:r.status,assignedAgentId:r.assigned_agent_id,callbackId:r.callback_id,createdAt:r.created_at}:null;}
+async function addQueueEntry(customerId,{queueId,phone,name,skill,priority,status,callbackId}){ const id=newId("qe"),now=new Date().toISOString();
+  const vals=[id,customerId,queueId||null,phone||null,name||null,skill||null,Number(priority)||5,status||"waiting",null,callbackId||null,now,now];
+  if(usePostgres) await pgQuery("INSERT INTO queue_entries (id,customer_id,queue_id,phone,name,skill,priority,status,assigned_agent_id,callback_id,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",vals);
+  else sqlRun("INSERT INTO queue_entries (id,customer_id,queue_id,phone,name,skill,priority,status,assigned_agent_id,callback_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",vals);
+  return toQueueEntry(usePostgres?(await pgQuery("SELECT * FROM queue_entries WHERE id=$1",[id])).rows[0]:sqlRow("SELECT * FROM queue_entries WHERE id=?",[id])); }
+async function listQueueEntries(customerId){ const rows=usePostgres?(await pgQuery("SELECT * FROM queue_entries WHERE customer_id=$1 ORDER BY priority ASC,created_at ASC LIMIT 500",[customerId])).rows:sqlRows("SELECT * FROM queue_entries WHERE customer_id=? ORDER BY priority ASC,created_at ASC LIMIT 500",[customerId]); return rows.map(toQueueEntry); }
+async function updateQueueEntry(customerId,id,patch){ const now=new Date().toISOString(); const status=patch.status||"waiting",agent=patch.assignedAgentId||null;
+  if(usePostgres) await pgQuery("UPDATE queue_entries SET status=$1,assigned_agent_id=$2,updated_at=$3 WHERE customer_id=$4 AND id=$5",[status,agent,now,customerId,id]);
+  else sqlRun("UPDATE queue_entries SET status=?,assigned_agent_id=?,updated_at=? WHERE customer_id=? AND id=?",[status,agent,now,customerId,id]);
+  const row=usePostgres?(await pgQuery("SELECT * FROM queue_entries WHERE customer_id=$1 AND id=$2",[customerId,id])).rows[0]:sqlRow("SELECT * FROM queue_entries WHERE customer_id=? AND id=?",[customerId,id]); return toQueueEntry(row); }
+async function setAgentSkill(customerId,agentId,skill,level){ const id=newId("sk"),vals=[id,customerId,agentId,String(skill),Number(level)||1];
+  if(usePostgres) await pgQuery("INSERT INTO agent_skills (id,customer_id,agent_id,skill,level) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (customer_id,agent_id,skill) DO UPDATE SET level=EXCLUDED.level",vals);
+  else sqlRun("INSERT INTO agent_skills (id,customer_id,agent_id,skill,level) VALUES (?,?,?,?,?) ON CONFLICT(customer_id,agent_id,skill) DO UPDATE SET level=excluded.level",vals);
+  return {agentId,skill:String(skill),level:Number(level)||1}; }
+async function listAgentSkills(customerId){ const rows=usePostgres?(await pgQuery("SELECT * FROM agent_skills WHERE customer_id=$1 ORDER BY skill,level DESC",[customerId])).rows:sqlRows("SELECT * FROM agent_skills WHERE customer_id=? ORDER BY skill,level DESC",[customerId]);
+  return rows.map(r=>({id:r.id,agentId:r.agent_id,skill:r.skill,level:r.level})); }
+
 // --- referrals ------------------------------------------------------------
 function toReferralCode(row) {
   if (!row) return null;
@@ -658,4 +729,6 @@ module.exports = {
   createReferral, findReferralByCustomer, updateReferralStatus, listReferrals,
   createLedgerEntry, findLedgerBySourceRef, listLedgerForReferral, listLedger,
   updateLedgerStatus, voidLedgerByPayment,
+  normalizePhone, addDnc, listDnc, isDnc, removeDnc, addCallback, listCallbacks, updateCallback,
+  createQueue, listQueues, addQueueEntry, listQueueEntries, updateQueueEntry, setAgentSkill, listAgentSkills,
 };
