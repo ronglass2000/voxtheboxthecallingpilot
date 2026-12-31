@@ -69,7 +69,7 @@ function applyVoxMode(){
   else if(VOX_MODE==="owner"){ hideVoxVideo(); showPage("owner"); }
   else { hideVoxVideo(); const tab=(location.hash||"#dashboard").slice(1); showPage(APP_PAGES.includes(tab)?tab:"dashboard"); }
 }
-function hideVoxVideoShow(){ const c=document.getElementById("vox-video-card"); if(c)c.style.display="flex"; }
+function hideVoxVideoShow(){ const c=document.getElementById("vox-video-card"); if(c)c.style.display="block"; }
 async function stationCheck(){
   const msg=document.getElementById("station-msg");
   try{ unlockVoxAudio(); [523,659,784].forEach((f,i)=>voxTone(f,i*0.22,0.2,"sine",0.16)); }catch(e){}
@@ -393,7 +393,7 @@ async function ownerCustomers() {
   } catch (e) { document.getElementById("owner-customers").textContent = e.message; }
 }
 
-function hideVoxVideo(){ const c=document.getElementById("vox-video-card"); ["vox-video","vox-dialer-video"].forEach(id=>{const v=document.getElementById(id); if(v){v.pause();v.removeAttribute("src");v.load();}}); if(c)c.style.display="none"; }
+function hideVoxVideo(){ const c=document.getElementById("vox-video-card"); document.querySelectorAll("#vox-video-card video").forEach(v=>{v.pause();v.removeAttribute("src");v.load();}); if(c)c.style.display="none"; }
 
 async function loadRecordings(){ try{ const r=await api("/api/recordings"); document.getElementById("recordings-list").innerHTML=(r.recordings.length?r.recordings.map(x=>"<div class='card'><p>"+esc(String(x.createdAt||"").slice(0,19).replace("T"," "))+" — "+x.durationSeconds+"s — "+esc(x.format||"mp3")+"</p><audio controls preload='none' src='"+x.playUrl+"'></audio> <a class='secondary' href='"+x.downloadUrl+"'>Download file</a></div>").join(""):"<p class='muted'>No recording files yet. Answered calls record automatically and every file lands here.</p>")+"<p class='muted'>"+esc(r.retention||"")+"</p>"; }catch(e){ document.getElementById("recordings-list").textContent=e.message; } }
 async function runQuality(){ try{ const r=await api("/api/quality",{method:"POST",body:JSON.stringify({transcript:document.getElementById("quality-text").value})}); document.getElementById("quality-msg").textContent=r.reply; }catch(e){} }
