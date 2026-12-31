@@ -284,7 +284,7 @@ async function t(name, fn) {
     assert.ok(!js.includes('alert("Supervisor '), "supervisor shell alert gone");
     assert.ok(!js.includes('" ready on live call")'), "callControl shell alert gone");
     for (const x of ["voxSound","incoming","outgoing","connected","disposition","hangup","ai-passed","toggleVoxSound","vox_sound_muted","AudioContext","loadReports","loadQueues"]) assert.ok(js.includes(x), x);
-    for (const x of ["vox-sound-toggle","Download call log CSV","Do Not Call","Virtual hold","app.js?v=10"]) assert.ok(home.includes(x), x);
+    for (const x of ["vox-sound-toggle","Download call log CSV","Do Not Call","Virtual hold","app.js?v=11"]) assert.ok(home.includes(x), x);
     assert.ok(!srv.includes("/api/owner/recordings"), "owner still no recordings");
   });
 
@@ -370,7 +370,7 @@ async function t(name, fn) {
       "loadInteractions","loadPacing","saveAmd","addWorkflow","addSurvey","addPaymentLink","saveSso","loadGlobalNumbers","loadCompliance"])
       assert.ok(js.includes(x), x);
     for (const x of ["Omnichannel Inbox","Screen-Pop","Workforce — forecast","Speech Analytics","Predictive pacing",
-      "Workflow automation","Post-call survey","Secure payment link","SSO config","Global numbers","compliance.html","app.js?v=10"])
+      "Workflow automation","Post-call survey","Secure payment link","SSO config","Global numbers","compliance.html","app.js?v=11"])
       assert.ok(home.includes(x), x);
     assert.ok(comp.includes("NOT HIPAA, SOC 2, or PCI certified"));
     assert.ok(!comp.includes("HIPAA certified</") && !home.includes("HIPAA certified"));
@@ -382,7 +382,8 @@ async function t(name, fn) {
   await t("five9 load split: sales/login station/app tabs/owner hidden", async () => {
     const js=fs.readFileSync("public/app.js","utf8"), home=fs.readFileSync("public/index.html","utf8");
     assert.ok(!home.includes('data-page="owner"'), "no public owner button");
-    for(const x of ["Station Check","3-tone beep","View My Dashboard","data-sales-nav"]) assert.ok(home.includes(x),x);
+    for(const x of ["Station Check","3-tone beep","View My Dashboard","data-sales-nav","topbar-btn",">Home</a>",">Pricing</a>",">Referral</a>",">Login</a>",">Sign Up</a>"]) assert.ok(home.includes(x),x);
+    assert.equal((home.match(/box-separator/g)||[]).length,4,"box logo between each topbar button");
     for(const x of ["VOX_MODE","/owner","/app","/login","stationCheck","enterApp","APP_PAGES"]) assert.ok(js.includes(x),x);
   });
   fs.unlinkSync(process.env.SQLITE_FILE);

@@ -69,3 +69,14 @@ footer { padding: 20px; border-top: 1px solid #333; color: var(--gray); font-siz
 #call-popup>*{max-width:520px;margin:8px auto;background:#161616;border:2px solid var(--red);border-radius:12px;padding:12px}
 
 .pw-wrap{display:flex;gap:6px;align-items:center}.pw-wrap input{flex:1}.pw-eye{background:#222;color:#fff;border:1px solid #555;border-radius:8px;padding:8px 10px;cursor:pointer;font-size:16px;line-height:1}.remember{display:flex;gap:8px;align-items:center;cursor:pointer}.remember input{width:auto}
+
+/* Ron Dec 31: sales top bar all the way across, spaced buttons, Vox box logo separators. */
+nav.topbar{position:sticky;top:0;z-index:20;width:100%;align-items:stretch;gap:clamp(6px,1.6vw,22px);padding:10px clamp(10px,2.5vw,36px);background:linear-gradient(90deg,#050505,#1a0503 50%,#050505);border-bottom:2px solid var(--gold);box-shadow:0 3px 18px rgba(225,6,0,.45)}
+nav.topbar .topbar-btn{flex:1 1 0;display:flex;align-items:center;justify-content:center;min-width:0;padding:12px 8px;background:#161616;color:#fff;border:1px solid var(--gold);border-radius:10px;text-decoration:none;font-weight:800;letter-spacing:.02em;text-align:center;transition:background .15s,transform .15s}
+nav.topbar .topbar-btn:hover,nav.topbar .topbar-btn:focus{background:var(--red);border-color:#fff;transform:translateY(-1px)}
+nav.topbar .topbar-btn.signup{background:var(--red);border-color:var(--gold)}
+nav.topbar .box-separator{display:flex;align-items:center;justify-content:center;flex:0 0 auto}
+nav.topbar .box-logo{width:34px;height:34px;filter:drop-shadow(0 0 7px rgba(225,6,0,.75))}
+@media(max-width:640px){nav.topbar{gap:4px;padding:8px 6px}nav.topbar .topbar-btn{font-size:12px;padding:10px 2px;border-radius:8px}nav.topbar .box-logo{width:21px;height:21px}}
+body:not([data-vox-mode="app"]) nav.topbar button{display:none}
+body[data-vox-mode="app"] nav.topbar [data-sales-nav],body[data-vox-mode="owner"] nav.topbar{display:none}
