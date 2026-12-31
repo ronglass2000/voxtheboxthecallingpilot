@@ -150,7 +150,7 @@ async function checkoutSub(trialRun) {
   try {
     const period = document.getElementById("bill-period").value;
     const agentCount = Number(document.getElementById("bill-agents").value) || 1;
-    const res = await api("/api/billing/checkout/subscription", { method: "POST", body: JSON.stringify({ billingPeriod: period, agentCount, trialRun: Boolean(trialRun), referralCode: referralCodeValue("bill-referral") }) });
+    const res = await api("/api/billing/checkout/subscription", { method: "POST", body: JSON.stringify({ billingPeriod: period, agentCount, trialRun: Boolean(trialRun), referralCode: referralCodeValue("bill-referral"), referralSource: referralSourceValue("bill-referral") }) });
     const msg = document.getElementById("bill-msg");
     msg.textContent = "Checkout created. Total " + money(res.totalDollars) + ". ";
     if (res.checkoutUrl) {
@@ -202,7 +202,7 @@ async function signup() {
     const res = await api("/api/auth/signup", { method: "POST", body: JSON.stringify({
       businessName: document.getElementById("su-business").value,
       email: document.getElementById("su-email").value,
-      password: document.getElementById("su-password").value, referralCode: referralCodeValue("su-referral") }) });
+      password: document.getElementById("su-password").value, referralCode: referralCodeValue("su-referral"), referralSource: referralSourceValue("su-referral") }) });
     saveRememberedEmail("su"); document.getElementById("auth-msg").textContent = "Welcome, " + res.businessName + ". You are logged in."; hideVoxVideo(); showPage("station");
   } catch (e) { document.getElementById("auth-msg").textContent = e.message; }
 }
@@ -210,7 +210,7 @@ async function login() {
   try {
     const res = await api("/api/auth/login", { method: "POST", body: JSON.stringify({
       email: document.getElementById("su-email").value,
-      password: document.getElementById("su-password").value, referralCode: referralCodeValue("su-referral") }) });
+      password: document.getElementById("su-password").value, referralCode: referralCodeValue("su-referral"), referralSource: referralSourceValue("su-referral") }) });
     saveRememberedEmail("su"); document.getElementById("auth-msg").textContent = "Welcome back, " + res.businessName + "."; hideVoxVideo(); showPage("station");
   } catch (e) { document.getElementById("auth-msg").textContent = e.message; }
 }
@@ -430,13 +430,24 @@ async function callControl(x){ const a=String(x).toLowerCase();
 (function captureRef(){
   try{
     var ref=new URLSearchParams(location.search).get("ref");
-    if(ref) localStorage.setItem("vox_ref", ref.trim().toUpperCase());
+    // First-touch proof: keep the first share link that brought them here.
+    if(ref && !localStorage.getItem("vox_ref")){
+      localStorage.setItem("vox_ref", ref.trim().toUpperCase());
+      localStorage.setItem("vox_ref_at", new Date().toISOString());
+    }
     var saved=localStorage.getItem("vox_ref")||"";
     ["su-referral","bill-referral"].forEach(function(id){var el=document.getElementById(id); if(el&&saved&&!el.value) el.value=saved;});
-    if(saved){ var m=document.getElementById("su-referral-msg"); if(m) m.textContent="Referral code "+saved+" will lock to your account at signup."; }
+    if(saved){ validateReferralBox(saved); }
   }catch(e){}
 })();
-function referralCodeValue(id){ var el=document.getElementById(id); var v=el?el.value.trim().toUpperCase():""; try{ if(!v) v=localStorage.getItem("vox_ref")||""; }catch(e){} return v||undefined; }
+async function validateReferralBox(code){
+  var m=document.getElementById("su-referral-msg"); if(!m) return;
+  try{ var r=await api("/api/referral/validate?code="+encodeURIComponent(code));
+    m.textContent=r.valid?("Referral "+r.code+" ("+r.referrerName+") will lock to your account at signup, before you pay. Trial alone earns them $0; first 3 paid months earn 10%."):("Referral code problem: "+r.error+" Clear the box if you do not want a referral.");
+  }catch(e){ m.textContent="Referral code "+code+" will be checked at signup."; }
+}
+function referralCodeValue(id){ var el=document.getElementById(id); var v=el?el.value.trim().toUpperCase():""; return v||undefined; }
+function referralSourceValue(id){ var v=referralCodeValue(id); if(!v) return undefined; try{ return localStorage.getItem("vox_ref")===v?"share_link":"typed_code"; }catch(e){ return "typed_code"; } }
 async function ownerCreateReferralCode(){
   try{
     var r=await api("/api/owner/referral-codes",{method:"POST",body:JSON.stringify({name:document.getElementById("ref-name").value,email:document.getElementById("ref-email").value})});
@@ -448,14 +459,23 @@ async function ownerReferrals(){
   try{
     var r=await api("/api/owner/referrals");
     var html="<p><strong>Owed: $"+(r.totals.owedCents/100).toFixed(2)+" · Paid out: $"+(r.totals.paidCents/100).toFixed(2)+"</strong></p>";
-    html+="<h4>Codes</h4>"+(r.codes.length?r.codes.map(function(c){return "<p>"+esc(c.code)+" — "+esc(c.referrerName)+" ("+esc(c.referrerEmail)+") — "+(c.active?"active":"off")+"<br>"+esc(c.link)+"</p>";}).join(""):"<p class='muted'>No codes yet.</p>");
+    html+="<h4>Codes</h4>"+(r.codes.length?r.codes.map(function(c){return "<p>"+esc(c.code)+" — "+esc(c.referrerName)+" ("+esc(c.referrerEmail)+") — "+(c.active?"active":"off")+"<br>"+esc(c.link)+" <button class='secondary' onclick=\"ownerReferralProof('"+c.code+"')\">Proof record</button></p>";}).join(""):"<p class='muted'>No codes yet.</p>");
     html+="<h4>Referred customers</h4>"+(r.referrals.length?r.referrals.map(function(x){return "<p>"+esc(x.code)+" → "+esc(x.referredEmail)+" — "+esc(x.status)+" — "+esc(String(x.createdAt).slice(0,10))+"</p>";}).join(""):"<p class='muted'>None yet.</p>");
     html+="<h4>Ledger (month 1-3, 10%)</h4>"+(r.ledger.length?r.ledger.map(function(e){return "<p>"+esc(e.code)+" · "+esc(e.referredEmail)+" · month "+e.monthNumber+" · paid $"+(e.paidAmountCents/100).toFixed(2)+" · owes $"+(e.owedCents/100).toFixed(2)+" · "+esc(e.status)+(e.status==="owed"?" <button class='secondary' onclick=\"ownerLedgerAction('"+e.id+"','mark-paid')\">Mark paid</button> <button class='secondary' onclick=\"ownerLedgerAction('"+e.id+"','void')\">Void</button>":"")+"</p>";}).join(""):"<p class='muted'>No paid months yet. Trial alone earns $0.</p>");
     document.getElementById("owner-referrals").innerHTML=html;
   }catch(e){ document.getElementById("owner-referrals").textContent=e.message; }
 }
 async function ownerLedgerAction(id,action){
-  try{ await api("/api/owner/referral-ledger/"+id+"/"+action,{method:"POST",body:"{}"}); ownerReferrals(); }catch(e){ alert(e.message); }
+  var method=action==="mark-paid"?prompt("Payout method (Cash App, PayPal, check...)",""):"";
+  if(action==="mark-paid"&&method===null) return;
+  try{ await api("/api/owner/referral-ledger/"+id+"/"+action,{method:"POST",body:JSON.stringify({payoutMethod:method||""})}); ownerReferrals(); }catch(e){ alert(e.message); }
+}
+async function ownerReferralProof(code){
+  try{ var r=await api("/api/owner/referrals/proof?code="+encodeURIComponent(code));
+    var blob=new Blob([JSON.stringify(r,null,2)],{type:"application/json"});
+    var a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download="Vox_Referral_Proof_"+code+".json"; a.click();
+    document.getElementById("ref-msg").textContent="Proof record downloaded for "+code+" — send it to the referrer when they ask.";
+  }catch(e){ alert(e.message); }
 }
 
 async function loadReports(){ try{ const r=await api("/api/reports"); const x=r.report;

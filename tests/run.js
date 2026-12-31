@@ -196,6 +196,31 @@ async function t(name, fn) {
     assert.ok(fs.readFileSync("public/app.js", "utf8").includes('get("ref")'));
   });
 
+  await t("referral proof audit: cross-source dedupe, lock source, payout method, exact wording", async () => {
+    const referral = billing;
+    const code2 = await db.createReferralCode({ code: "VOX-PROOF-1001", referrerName: "Proof Pat", referrerEmail: "pat@example.com" });
+    const buyer2 = await db.createUser({ businessName: "Proof Buyer", email: "proofbuyer@example.com", passwordHash: "x" });
+    const locked = await db.createReferral({ code: code2.code, referrerName: "Proof Pat", referrerEmail: "pat@example.com", referredCustomerId: buyer2.id, referredEmail: buyer2.email, lockSource: "share_link" });
+    assert.strictEqual(locked.lockSource, "share_link");
+    const dupLock = await db.createReferral({ code: "VOX-OTHER-9999", referrerName: "Other", referrerEmail: "o@example.com", referredCustomerId: buyer2.id, referredEmail: buyer2.email });
+    assert.strictEqual(dupLock.code, code2.code, "duplicate lock keeps first code");
+    let r = await referral.recordSubscriptionPayment(db, { customerId: buyer2.id, customerEmail: buyer2.email, amountCents: 24100, interval: "month", sourceRef: "checkout:cs_proof", paymentIntentId: "pi_proof" });
+    assert.strictEqual(r.recorded.length, 1);
+    r = await referral.recordSubscriptionPayment(db, { customerId: buyer2.id, customerEmail: buyer2.email, amountCents: 24100, interval: "month", sourceRef: "invoice:in_proof", stripeInvoiceId: "in_proof", paymentIntentId: "pi_other" });
+    assert.strictEqual(r.recorded.length, 0, "checkout+invoice same payment must not double-count");
+    assert.strictEqual(r.reason, "already_recorded_cross_source");
+    const entry = (await db.listLedgerForReferral(locked.id))[0];
+    await db.updateLedgerStatus(entry.id, "paid", "Cash App");
+    const paidEntry = (await db.listLedgerForReferral(locked.id))[0];
+    assert.strictEqual(paidEntry.payoutMethod, "Cash App"); assert.ok(paidEntry.paidAt);
+    await db.voidLedgerByPayment({ paymentIntentId: "pi_proof" });
+    assert.strictEqual((await db.listLedgerForReferral(locked.id))[0].status, "void", "refund voids");
+    const srv = fs.readFileSync("server.js", "utf8"), js = fs.readFileSync("public/app.js", "utf8"), page = fs.readFileSync("public/referral.html", "utf8");
+    for (const x of ["/api/owner/referrals/proof", "referral_after_payment", "lockedAt", "lockSource", "payoutMethod"]) assert.ok(srv.includes(x), x);
+    for (const x of ["ownerReferralProof", "Proof record", "vox_ref_at", "validateReferralBox"]) assert.ok(js.includes(x), x);
+    assert.ok(page.includes("Your referral comes from your share link. Share your personal Vox link. When somebody clicks your link, signs up, and subscribes — not just the trial — you get 10% of what they pay for their first 3 months. Your link/code must be used before they pay, that's how we prove it's your referral."));
+  });
+
   await t("remember login email + show/hide password, password never in localStorage", () => {
     const home = fs.readFileSync("public/index.html", "utf8");
     const js = fs.readFileSync("public/app.js", "utf8");
@@ -284,7 +309,7 @@ async function t(name, fn) {
     assert.ok(!js.includes('alert("Supervisor '), "supervisor shell alert gone");
     assert.ok(!js.includes('" ready on live call")'), "callControl shell alert gone");
     for (const x of ["voxSound","incoming","outgoing","connected","disposition","hangup","ai-passed","toggleVoxSound","vox_sound_muted","AudioContext","loadReports","loadQueues"]) assert.ok(js.includes(x), x);
-    for (const x of ["vox-sound-toggle","Download call log CSV","Do Not Call","Virtual hold","app.js?v=11"]) assert.ok(home.includes(x), x);
+    for (const x of ["vox-sound-toggle","Download call log CSV","Do Not Call","Virtual hold","app.js?v=12"]) assert.ok(home.includes(x), x);
     assert.ok(!srv.includes("/api/owner/recordings"), "owner still no recordings");
   });
 
@@ -370,7 +395,7 @@ async function t(name, fn) {
       "loadInteractions","loadPacing","saveAmd","addWorkflow","addSurvey","addPaymentLink","saveSso","loadGlobalNumbers","loadCompliance"])
       assert.ok(js.includes(x), x);
     for (const x of ["Omnichannel Inbox","Screen-Pop","Workforce — forecast","Speech Analytics","Predictive pacing",
-      "Workflow automation","Post-call survey","Secure payment link","SSO config","Global numbers","compliance.html","app.js?v=11"])
+      "Workflow automation","Post-call survey","Secure payment link","SSO config","Global numbers","compliance.html","app.js?v=12"])
       assert.ok(home.includes(x), x);
     assert.ok(comp.includes("NOT HIPAA, SOC 2, or PCI certified"));
     assert.ok(!comp.includes("HIPAA certified</") && !home.includes("HIPAA certified"));

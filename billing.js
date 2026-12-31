@@ -322,6 +322,20 @@ async function recordSubscriptionPayment(db, { customerId, customerEmail, amount
   if (sourceRef && await db.findLedgerBySourceRef(sourceRef)) {
     return { recorded: [], reason: "already_recorded" };
   }
+  if (db.findLedgerByPayment && await db.findLedgerByPayment({ stripeInvoiceId, paymentIntentId })) {
+    return { recorded: [], reason: "already_recorded_payment" };
+  }
+  // Checkout-session and invoice.paid can both fire for the SAME first
+  // subscription payment with different source refs / payment intents.
+  // Cross-source duplicate guard: same referral + same amount within 7 days.
+  {
+    const prior = await db.listLedgerForReferral(referral.id);
+    const perMonth = interval === "year" ? Math.round(Number(amountCents) / 12) : Number(amountCents);
+    const dup = prior.find((e) => e.status !== "void" && e.paidAmountCents === perMonth &&
+      Math.abs(Date.now() - Date.parse(e.createdAt)) < 7 * 86400000 &&
+      String(e.sourceRef || "").split(":")[0] !== String(sourceRef || "").split(":")[0]);
+    if (dup) return { recorded: [], reason: "already_recorded_cross_source" };
+  }
   const existing = (await db.listLedgerForReferral(referral.id)).filter((e) => e.status !== "void");
   const monthsUsed = existing.length;
   if (monthsUsed >= REFERRAL_MAX_MONTHS) return { recorded: [], reason: "cap_3_months_reached" };

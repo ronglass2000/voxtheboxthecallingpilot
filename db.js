@@ -71,7 +71,7 @@ const TABLES_SQL = {
     id TEXT PRIMARY KEY, code TEXT NOT NULL,
     referrer_name TEXT, referrer_email TEXT,
     referred_customer_id TEXT NOT NULL UNIQUE, referred_email TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL)`,
+    status TEXT NOT NULL DEFAULT 'pending', lock_source TEXT, created_at TEXT NOT NULL)`,
   dnc_numbers: `CREATE TABLE IF NOT EXISTS dnc_numbers (
     id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, phone_norm TEXT NOT NULL,
     phone TEXT, reason TEXT, created_at TEXT NOT NULL,
@@ -110,7 +110,7 @@ const TABLES_SQL = {
     month_number INTEGER NOT NULL, paid_amount_cents INTEGER NOT NULL,
     owed_cents INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'owed',
     source_ref TEXT UNIQUE, stripe_invoice_id TEXT, payment_intent_id TEXT,
-    created_at TEXT NOT NULL, paid_at TEXT)`,
+    payout_method TEXT, created_at TEXT NOT NULL, paid_at TEXT)`,
 };
 
 function newId(prefix) {
@@ -156,11 +156,17 @@ async function init() {
     const { Pool } = require("pg");
     pgPool = new Pool({ connectionString: DATABASE_URL });
     for (const sql of Object.values(TABLES_SQL)) await pgPool.query(sql);
+    await pgPool.query("ALTER TABLE referrals ADD COLUMN IF NOT EXISTS lock_source TEXT");
+    await pgPool.query("ALTER TABLE referral_ledger ADD COLUMN IF NOT EXISTS payout_method TEXT");
   } else {
     const { DatabaseSync } = require("node:sqlite");
     const file = process.env.SQLITE_FILE || path.join(__dirname, "data.sqlite");
     sqliteDb = new DatabaseSync(file);
     for (const sql of Object.values(TABLES_SQL)) sqliteDb.exec(sql);
+    for (const [table,col] of [["referrals","lock_source"],["referral_ledger","payout_method"]]) {
+      const cols=sqliteDb.prepare("PRAGMA table_info("+table+")").all().map(r=>r.name);
+      if(!cols.includes(col)) sqliteDb.exec("ALTER TABLE "+table+" ADD COLUMN "+col+" TEXT");
+    }
   }
 }
 
@@ -651,7 +657,7 @@ function toReferral(row) {
   if (!row) return null;
   return { id: row.id, code: row.code, referrerName: row.referrer_name, referrerEmail: row.referrer_email,
     referredCustomerId: row.referred_customer_id, referredEmail: row.referred_email,
-    status: row.status, createdAt: row.created_at };
+    status: row.status, lockSource: row.lock_source || null, createdAt: row.created_at };
 }
 function toLedger(row) {
   if (!row) return null;
@@ -660,7 +666,7 @@ function toLedger(row) {
     monthNumber: row.month_number, paidAmountCents: row.paid_amount_cents,
     owedCents: row.owed_cents, status: row.status, sourceRef: row.source_ref,
     stripeInvoiceId: row.stripe_invoice_id, paymentIntentId: row.payment_intent_id,
-    createdAt: row.created_at, paidAt: row.paid_at };
+    payoutMethod: row.payout_method || null, createdAt: row.created_at, paidAt: row.paid_at };
 }
 async function createReferralCode({ code, referrerName, referrerEmail }) {
   const id = newId("refcode"); const now = new Date().toISOString();
@@ -686,11 +692,13 @@ async function setReferralCodeActive(code, active) {
   else sqlRun("UPDATE referral_codes SET active = ? WHERE code = ?", [active ? 1 : 0, code]);
   return findReferralCode(code);
 }
-async function createReferral({ code, referrerName, referrerEmail, referredCustomerId, referredEmail }) {
+async function createReferral({ code, referrerName, referrerEmail, referredCustomerId, referredEmail, lockSource }) {
   const id = newId("ref"); const now = new Date().toISOString();
-  const params = [id, code, referrerName || null, referrerEmail || null, referredCustomerId, referredEmail, now];
-  if (usePostgres) await pgQuery("INSERT INTO referrals (id,code,referrer_name,referrer_email,referred_customer_id,referred_email,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)", params);
-  else sqlRun("INSERT INTO referrals (id,code,referrer_name,referrer_email,referred_customer_id,referred_email,created_at) VALUES (?,?,?,?,?,?,?)", params);
+  const params = [id, code, referrerName || null, referrerEmail || null, referredCustomerId, referredEmail, lockSource || null, now];
+  try {
+  if (usePostgres) await pgQuery("INSERT INTO referrals (id,code,referrer_name,referrer_email,referred_customer_id,referred_email,lock_source,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)", params);
+  else sqlRun("INSERT INTO referrals (id,code,referrer_name,referrer_email,referred_customer_id,referred_email,lock_source,created_at) VALUES (?,?,?,?,?,?,?,?)", params);
+  } catch(e) { const existing=await findReferralByCustomer(referredCustomerId); if(existing) return existing; throw e; }
   return findReferralByCustomer(referredCustomerId);
 }
 async function findReferralByCustomer(customerId) {
@@ -727,6 +735,14 @@ async function findLedgerBySourceRef(sourceRef) {
     : sqlRow("SELECT * FROM referral_ledger WHERE source_ref = ?", [sourceRef]);
   return toLedger(row);
 }
+async function findLedgerByPayment({ stripeInvoiceId, paymentIntentId }) {
+  for (const [col,val] of [["stripe_invoice_id",stripeInvoiceId],["payment_intent_id",paymentIntentId]]) {
+    if(!val) continue;
+    const row=usePostgres?(await pgQuery("SELECT * FROM referral_ledger WHERE "+col+" = $1 ORDER BY month_number",[val])).rows[0]:sqlRow("SELECT * FROM referral_ledger WHERE "+col+" = ? ORDER BY month_number",[val]);
+    if(row) return toLedger(row);
+  }
+  return null;
+}
 async function listLedgerForReferral(referralId) {
   const rows = usePostgres
     ? (await pgQuery("SELECT * FROM referral_ledger WHERE referral_id = $1 ORDER BY month_number", [referralId])).rows
@@ -739,10 +755,10 @@ async function listLedger() {
     : sqlRows("SELECT * FROM referral_ledger ORDER BY created_at DESC", []);
   return rows.map(toLedger);
 }
-async function updateLedgerStatus(id, status) {
+async function updateLedgerStatus(id, status, payoutMethod) {
   const paidAt = status === "paid" ? new Date().toISOString() : null;
-  if (usePostgres) await pgQuery("UPDATE referral_ledger SET status = $1, paid_at = COALESCE($2, paid_at) WHERE id = $3", [status, paidAt, id]);
-  else sqlRun("UPDATE referral_ledger SET status = ?, paid_at = COALESCE(?, paid_at) WHERE id = ?", [status, paidAt, id]);
+  if (usePostgres) await pgQuery("UPDATE referral_ledger SET status = $1, paid_at = COALESCE($2, paid_at), payout_method = COALESCE($3, payout_method) WHERE id = $4", [status, paidAt, payoutMethod || null, id]);
+  else sqlRun("UPDATE referral_ledger SET status = ?, paid_at = COALESCE(?, paid_at), payout_method = COALESCE(?, payout_method) WHERE id = ?", [status, paidAt, payoutMethod || null, id]);
   const row = usePostgres
     ? (await pgQuery("SELECT * FROM referral_ledger WHERE id = $1", [id])).rows[0]
     : sqlRow("SELECT * FROM referral_ledger WHERE id = ?", [id]);
@@ -767,7 +783,7 @@ module.exports = {
   recordVisit, visitsSince, createContact, countContactsSince, countUsersSince,
   createReferralCode, findReferralCode, listReferralCodes, setReferralCodeActive,
   createReferral, findReferralByCustomer, updateReferralStatus, listReferrals,
-  createLedgerEntry, findLedgerBySourceRef, listLedgerForReferral, listLedger,
+  createLedgerEntry, findLedgerBySourceRef, findLedgerByPayment, listLedgerForReferral, listLedger,
   updateLedgerStatus, voidLedgerByPayment,
   normalizePhone, addDnc, listDnc, isDnc, removeDnc, addCallback, listCallbacks, updateCallback,
   createQueue, listQueues, addQueueEntry, listQueueEntries, updateQueueEntry, setAgentSkill, listAgentSkills,

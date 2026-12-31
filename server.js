@@ -363,7 +363,7 @@ app.get("/api/referral/validate", async (req, res) => {
 });
 
 app.post("/api/auth/signup", async (req, res) => {
-  const { businessName, email, password, referralCode } = req.body || {};
+  const { businessName, email, password, referralCode, referralSource } = req.body || {};
   if (!businessName || !email || !password) return res.status(400).json({ error: "Business name, email, and password are required." });
   if (String(password).length < 10) return res.status(400).json({ error: "Password must be at least 10 characters." });
   const existing = await db.findUserByEmail(String(email).toLowerCase());
@@ -379,7 +379,7 @@ app.post("/api/auth/signup", async (req, res) => {
     businessName: String(businessName), email: String(email).toLowerCase(),
     passwordHash: hashPassword(String(password)),
   });
-  if (refRow) await db.createReferral({ code: refRow.code, referrerName: refRow.referrerName, referrerEmail: refRow.referrerEmail, referredCustomerId: user.id, referredEmail: user.email });
+  if (refRow) await db.createReferral({ code: refRow.code, referrerName: refRow.referrerName, referrerEmail: refRow.referrerEmail, referredCustomerId: user.id, referredEmail: user.email, lockSource: ["share_link","typed_code"].includes(referralSource)?referralSource:"signup" });
   res.setHeader("Set-Cookie", `vox_session=${encodeURIComponent(signCookie(user.id))}; HttpOnly; Path=/; SameSite=Lax`);
   res.status(201).json({ ...customerView(user), referralCode: refRow ? refRow.code : null });
   notify(
@@ -459,17 +459,22 @@ app.get("/api/billing/proration", (req, res) => {
 
 app.post("/api/billing/checkout/subscription", requireCustomer, async (req, res) => {
   try {
-    const { billingPeriod, agentCount, trialRun, referralCode } = req.body || {};
+    const { billingPeriod, agentCount, trialRun, referralCode, referralSource } = req.body || {};
     const total = billing.subscriptionTotal(billingPeriod, Number(agentCount));
     // Referral locks before payment: existing lock wins, new code must validate.
     let locked = await db.findReferralByCustomer(req.user.id);
     const refCode = referral.normalizeCode(referralCode);
     if (refCode && locked && locked.code !== refCode) return res.status(400).json({ error: "A different referral code (" + locked.code + ") is already locked to this account." });
     if (refCode && !locked) {
+      const priorOrders = await db.ordersForCustomer(req.user.id);
+      if (priorOrders.some((o) => o.kind === "subscription" && (o.paid || o.status === "released"))) {
+        return res.status(400).json({ error: "Referral code must lock before the first payment. This account already paid, so no referral can be added after the fact.", code: "referral_after_payment" });
+      }
       const row = await db.findReferralCode(refCode);
       const check = referral.validateReferral(row, req.user.email);
       if (!check.ok) return res.status(400).json({ error: check.error, code: check.code });
-      locked = await db.createReferral({ code: row.code, referrerName: row.referrerName, referrerEmail: row.referrerEmail, referredCustomerId: req.user.id, referredEmail: req.user.email });
+      locked = await db.createReferral({ code: row.code, referrerName: row.referrerName, referrerEmail: row.referrerEmail, referredCustomerId: req.user.id, referredEmail: req.user.email, lockSource: ["share_link","typed_code"].includes(referralSource)?referralSource:"checkout" });
+      if (locked.code !== row.code) return res.status(400).json({ error: "A different referral code (" + locked.code + ") is already locked to this account." });
     }
     const { order, checkoutUrl, sessionId } = await billing.createSubscriptionCheckout({
       customer: req.user, billingPeriod, agentCount: Number(agentCount), trialRun: Boolean(trialRun),
@@ -1423,6 +1428,32 @@ app.get("/api/owner/referrals", requireOwner, async (req, res) => {
   res.json({ codes: codes.map((c) => ({ ...c, link: base + "/?ref=" + c.code })), referrals, ledger, totals });
 });
 
+app.get("/api/owner/referrals/proof", requireOwner, async (req, res) => {
+  const code = referral.normalizeCode(req.query.code);
+  const email = String(req.query.email || "").trim().toLowerCase();
+  const [codes, referrals, ledger, users, orders] = await Promise.all([db.listReferralCodes(), db.listReferrals(), db.listLedger(), db.listUsers(), db.allOrders()]);
+  const matchedCodes = codes.filter((c) => (!code || c.code === code) && (!email || c.referrerEmail === email));
+  if (!matchedCodes.length) return res.status(404).json({ error: "No referral code found for that code/email." });
+  const proof = matchedCodes.map((c) => ({
+    code: c.code, link: (PUBLIC_BASE_URL || "https://voxtheboxthecallingpilot.com") + "/?ref=" + c.code,
+    referrerName: c.referrerName, referrerEmail: c.referrerEmail, codeCreatedAt: c.createdAt, active: c.active,
+    terms: "10% of what referred customer actually pays, first 3 subscription months; trial alone $0; link/code must lock before paying.",
+    referrals: referrals.filter((r) => r.code === c.code).map((r) => {
+      const user = users.find((u) => u.id === r.referredCustomerId) || {};
+      const entries = ledger.filter((e) => e.referralId === r.id).sort((a,b)=>a.monthNumber-b.monthNumber);
+      return { referredEmail: r.referredEmail, businessName: user.businessName || null, signupAt: user.createdAt || null,
+        lockedAt: r.createdAt, lockSource: r.lockSource, status: r.status,
+        plan: { billingPeriod: user.billingPeriod || null, agentCount: user.agentCount || 0, subscriptionStatus: user.subscriptionStatus || null },
+        paidOrders: orders.filter((o)=>o.customerId===r.referredCustomerId && o.kind==="subscription").map((o)=>({status:o.status,paid:o.paid,paidAt:o.paidAt,amountCents:o.details&&o.details.amountCents,trialRun:Boolean(o.details&&o.details.trialRun)})),
+        months: entries.map((e)=>({month:e.monthNumber,customerPaidCents:e.paidAmountCents,owedCents:e.owedCents,status:e.status,recordedAt:e.createdAt,stripeInvoiceId:e.stripeInvoiceId,paymentIntentId:e.paymentIntentId,sourceRef:e.sourceRef,payoutAt:e.paidAt,payoutMethod:e.payoutMethod})),
+        totals: { owedCents: entries.filter(e=>e.status==="owed").reduce((n,e)=>n+e.owedCents,0),
+                  paidCents: entries.filter(e=>e.status==="paid").reduce((n,e)=>n+e.owedCents,0),
+                  voidCents: entries.filter(e=>e.status==="void").reduce((n,e)=>n+e.owedCents,0) } };
+    }),
+  }));
+  res.json({ generatedAt: new Date().toISOString(), proof });
+});
+
 app.post("/api/owner/referral-codes/:code/active", requireOwner, async (req, res) => {
   const row = await db.setReferralCodeActive(referral.normalizeCode(req.params.code), Boolean((req.body || {}).active));
   if (!row) return res.status(404).json({ error: "Code not found." });
@@ -1432,7 +1463,7 @@ app.post("/api/owner/referral-codes/:code/active", requireOwner, async (req, res
 app.post("/api/owner/referral-ledger/:id/:action", requireOwner, async (req, res) => {
   const status = req.params.action === "mark-paid" ? "paid" : req.params.action === "void" ? "void" : null;
   if (!status) return res.status(400).json({ error: "Unknown action." });
-  const row = await db.updateLedgerStatus(req.params.id, status);
+  const row = await db.updateLedgerStatus(req.params.id, status, String((req.body || {}).payoutMethod || "").slice(0,80) || null);
   if (!row) return res.status(404).json({ error: "Ledger entry not found." });
   res.json(row);
 });
