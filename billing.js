@@ -186,6 +186,21 @@ async function createLeadPoolCheckout({ customer, category, size, baseUrl, creat
   return { order, checkoutUrl: session.url, sessionId: session.id };
 }
 
+// Secure payment link (PCI: card entry happens on Stripe's hosted
+// page, never in Vox). Creating a link charges nothing.
+async function createSecurePaymentLink({ amountCents, description, customerId }) {
+  if (!billingConfigured) throw Object.assign(new Error(billingNotConfiguredMessage()), { statusCode: 503 });
+  const amount = Math.round(Number(amountCents));
+  if (!Number.isFinite(amount) || amount < 50) throw Object.assign(new Error("Payment link amount must be at least $0.50."), { statusCode: 400 });
+  const link = await stripe.paymentLinks.create({
+    line_items: [{ price_data: { currency: "usd",
+      product_data: { name: String(description || "Vox secure payment").slice(0, 120) },
+      unit_amount: amount }, quantity: 1 }],
+    metadata: { kind: "secure_payment_link", customerId: customerId || "" },
+  });
+  return { id: link.id, url: link.url, amountCents: amount, active: link.active !== false };
+}
+
 function verifyStripeWebhook(rawBody, signatureHeader) {
   if (!webhookConfigured) throw Object.assign(new Error(billingNotConfiguredMessage()), { statusCode: 503 });
   if (!signatureHeader) throw Object.assign(new Error("Missing Stripe signature header."), { statusCode: 400 });
@@ -337,7 +352,7 @@ module.exports = {
   billingConfigured, billingMode, BILLING_MODE, billingStatus, resolveBillingConfig,
   webhookConfigured, stripeHasLiveKey, stripeSdkMissing,
   billingNotConfiguredMessage, checkoutBaseUrl,
-  createSubscriptionCheckout, createLeadPoolCheckout,
+  createSubscriptionCheckout, createLeadPoolCheckout, createSecurePaymentLink,
   verifyStripeWebhook, applyCheckoutCompleted, applySubscriptionEvent,
   REFERRAL_RATE, REFERRAL_MAX_MONTHS, normalizeCode, generateCode, owedCents, validateReferral, invoiceSubscriptionAmount, recordSubscriptionPayment,
 };

@@ -241,10 +241,17 @@
 
   <!-- INBOX -->
   <section class="page" id="page-inbox">
-    <h2>Omnichannel Inbox</h2>
-    <p>Voice, SMS, chat, and email in one queue .</p>
-    <div class="card"><p><strong>SMS:</strong> Customer messages appear here. — <button class="secondary">Reply</button></p>
-    <p><strong>Chat:</strong> Website chats appear here. — <button class="secondary">Reply</button></p></div>
+    <h2>Omnichannel Inbox — SMS, chat, email</h2>
+    <div class="card"><p>Voice, SMS, chat, and email in one queue. Chat is live in Vox now. SMS sends when you enable it and a Telnyx messaging profile/number is set at buyer setup (nothing charged until then). Email sends when an email provider key is set. STOP texts auto-add to Do Not Call.</p>
+    <label>Channel <select id="inbox-channel"><option value="chat">Chat</option><option value="sms">SMS</option><option value="email">Email</option></select></label>
+    <label>To <input id="inbox-to" placeholder="Phone, email, or visitor name"></label>
+    <label>Subject (email) <input id="inbox-subject" placeholder="Subject"></label>
+    <label>Message <textarea id="inbox-body" rows="3"></textarea></label>
+    <button class="cta" onclick="sendInbox()">Send / save to inbox</button>
+    <label><input type="checkbox" id="sms-enabled"> Enable SMS sending (buyer spend when a messaging profile/number is set)</label>
+    <button class="secondary" onclick="saveSmsConfig()">Save SMS setting</button>
+    <button class="secondary" onclick="loadInbox()">Refresh inbox</button>
+    <p id="inbox-msg" class="muted"></p><div id="inbox-list"></div></div>
   </section>
 
   <!-- IVR -->
@@ -264,29 +271,59 @@
   <!-- CRM -->
   <section class="page" id="page-crm">
     <h2>CRM Integrations + Screen-Pop</h2>
-    <div class="card"><p>When a call arrives, the matching CRM record pops on screen with the caller info Integrations are configured per business in settings.</p></div>
+    <div class="card"><p>Screen-pop is real now from your Vox leads, calls, and messages. Salesforce / HubSpot / Zoho / webhook config is ready and activates with your own API/OAuth credentials — Vox never fakes a sync. Dispositions post to your CRM webhook when one is set.</p>
+    <label>Provider <select id="crm-provider"><option value="webhook">Webhook</option><option value="salesforce">Salesforce</option><option value="hubspot">HubSpot</option><option value="zoho">Zoho</option><option value="none">None</option></select></label>
+    <label>Instance URL <input id="crm-instance" placeholder="https://yourorg.salesforce.com"></label>
+    <label>Webhook URL <input id="crm-webhook" placeholder="https://your-crm.example/vox"></label>
+    <label>API key / token (stored masked) <input id="crm-key" type="password" placeholder="Your CRM key"></label>
+    <button class="cta" onclick="saveCrm()">Save CRM config</button>
+    <label>Screen-pop lookup phone <input id="pop-phone" placeholder="+1 234 555 0100"></label>
+    <button class="secondary" onclick="screenPop()">Pop record</button>
+    <p id="crm-msg" class="muted"></p><div id="pop-list"></div></div>
   </section>
 
   <!-- WORKFORCE -->
   <section class="page" id="page-workforce">
-    <h2>Workforce</h2>
-    <div class="card"><p>Schedules, adherence, and forecasting. Forecast from your real call log:</p><button class="secondary" onclick="workforceForecast()">Run forecast</button><p id="forecast-msg"></p></div>
+    <h2>Workforce — forecast, schedules, adherence</h2>
+    <div class="card"><p>Forecast from your real call log (hourly volume × handle time ÷ occupancy), agent schedules, and adherence check-ins.</p>
+    <button class="cta" onclick="workforceForecast()">Run forecast</button><p id="forecast-msg"></p>
+    <label>Agent ID <input id="sched-agent" placeholder="Agent id from Agents page"></label>
+    <label>Day <input id="sched-day" type="date"></label>
+    <label>Start <input id="sched-start" type="time" value="09:00"></label>
+    <label>End <input id="sched-end" type="time" value="17:00"></label>
+    <button class="secondary" onclick="addSchedule()">Add schedule</button>
+    <button class="secondary" onclick="loadSchedules()">Refresh schedules / adherence</button>
+    <div id="schedules-list"></div></div>
   </section>
 
   <!-- ANALYTICS -->
   <section class="page" id="page-analytics">
-    <h2>Analytics</h2>
-    <div class="card"><p>Real reports from your call log: answer rate, average handle time, dispositions.</p>
+    <h2>Analytics + Speech Analytics</h2>
+    <div class="card"><p>Real reports from your call log, plus transcript keyword / sentiment / talk-ratio analysis.</p>
     <button class="cta" onclick="loadReports()">Load report</button>
     <a class="secondary" href="/api/reports/calls.csv">Download call log CSV</a>
-    <div id="reports-list"></div></div>
+    <div id="reports-list"></div>
+    <label>Transcript (Agent: / Customer: lines for talk ratio) <textarea id="transcript-text" rows="5"></textarea></label>
+    <button class="cta" onclick="analyzeTranscriptUi()">Analyze transcript</button>
+    <button class="secondary" onclick="loadTranscripts()">Refresh analyses</button>
+    <p id="transcript-msg"></p><div id="transcripts-list"></div></div>
+    <div class="card"><h3>Quality scorecards + coaching</h3>
+    <label>Agent name <input id="qm-agent" placeholder="Agent"></label>
+    <label>Greeting /20 <input id="qm-greeting" type="number" value="16"></label>
+    <label>Empathy /20 <input id="qm-empathy" type="number" value="16"></label>
+    <label>Accuracy /20 <input id="qm-accuracy" type="number" value="16"></label>
+    <label>Compliance /20 <input id="qm-compliance" type="number" value="20"></label>
+    <label>Closing /20 <input id="qm-closing" type="number" value="14"></label>
+    <button class="cta" onclick="addScorecard()">Save scorecard</button>
+    <button class="secondary" onclick="loadScorecards()">Refresh scorecards</button>
+    <div id="qm-list"></div></div>
   </section>
-
 
   <!-- INTERACTIONS -->
   <section class="page" id="page-interactions">
     <h2>Interactions</h2>
-    <div class="card"><p>Every interaction — call, text, chat, email — lands here with its transcript and outcome .</p></div>
+    <div class="card"><p>Every call, text, chat, email, and survey response in one timeline.</p>
+    <button class="cta" onclick="loadInteractions()">Refresh interactions</button><div id="interactions-list"></div></div>
   </section>
 
   <!-- RECORDINGS -->
@@ -300,20 +337,54 @@
 
   <!-- CAMPAIGNS -->
   <section class="page" id="page-campaigns">
-    <h2>Campaigns</h2>
-    <div class="card"><p>Campaigns run through the Live Dialer.</p></div>
+    <h2>Campaigns — pacing, AMD, workflows, surveys, payments</h2>
+    <div class="card"><h3>Predictive pacing + abandon guard</h3>
+    <button class="cta" onclick="loadPacing()">Check pacing</button><p id="pacing-msg"></p>
+    <h3>Answering-machine detection + voicemail drop</h3>
+    <label><input type="checkbox" id="amd-enabled"> Enable AMD on outbound (Telnyx detection, buyer call spend)</label>
+    <label>Voicemail drop message <textarea id="amd-text" rows="2" placeholder="Hi, this is... please call us back."></textarea></label>
+    <button class="secondary" onclick="saveAmd()">Save AMD / voicemail drop</button><p id="amd-msg" class="muted"></p></div>
+    <div class="card"><h3>Workflow automation</h3>
+    <label>Name <input id="wf-name" placeholder="Callback on No Answer"></label>
+    <label>Trigger <select id="wf-trigger"><option value="disposition">Disposition</option><option value="message_received">Message received</option></select></label>
+    <label>Disposition match <input id="wf-disposition" placeholder="No Answer"></label>
+    <label>Action <select id="wf-action"><option value="callback">Create callback</option><option value="dnc">Add to DNC</option><option value="inbox_draft">Inbox draft</option><option value="webhook">Webhook</option></select></label>
+    <button class="cta" onclick="addWorkflow()">Add workflow</button>
+    <button class="secondary" onclick="loadWorkflows()">Refresh workflows</button><div id="workflows-list"></div></div>
+    <div class="card"><h3>Post-call survey</h3>
+    <label>Survey name <input id="survey-name" placeholder="Post-call survey"></label>
+    <button class="cta" onclick="addSurvey()">Create survey</button>
+    <button class="secondary" onclick="loadSurveys()">Refresh surveys</button><div id="surveys-list"></div></div>
+    <div class="card"><h3>Secure payment link</h3>
+    <p class="muted">Card entry on Stripe's hosted page — cards never touch Vox. Creating a link charges nothing.</p>
+    <label>Amount $ <input id="pay-amount" type="number" value="25"></label>
+    <label>Description <input id="pay-desc" placeholder="Deposit / service payment"></label>
+    <button class="cta" onclick="addPaymentLink()">Create payment link</button>
+    <button class="secondary" onclick="loadPaymentLinks()">Refresh links</button><div id="pay-list"></div></div>
   </section>
 
   <!-- GENAI -->
   <section class="page" id="page-genai">
     <h2>GenAI Studio</h2>
-    <div class="card"><p>Build AI voice and message flows here AI replies are powered by the configured AI provider.</p></div>
+    <div class="card"><p>AI voice/message flows run from Vox AI Voice (script, rebuttals, AI Dial). Transcript analysis and QM coaching live in Analytics. Live transcription/agent-assist depth needs a real call + transcription provider at buyer setup — not claimed as live today.</p>
+    <button class="secondary" onclick="showPage('voice')">Open Vox AI Voice</button>
+    <button class="secondary" onclick="showPage('analytics')">Open speech analytics</button></div>
   </section>
 
   <!-- GENIUS -->
   <section class="page" id="page-genius">
-    <h2>Genius Routing</h2>
-    <div class="card"><p>High-intent callers route to your best closer first; everyone else joins the next-available queue .</p></div>
+    <h2>Genius Routing, SSO, Global Numbers, Compliance</h2>
+    <div class="card"><p>Skills + priority routing runs in IVR &amp; Queues (best active skilled agent first, virtual-hold callback). SSO, global numbers, and compliance readiness below — honest status, no certification claims.</p>
+    <button class="secondary" onclick="showPage('ivr')">Open queues / skills routing</button>
+    <h3>SSO config (OIDC / SAML)</h3>
+    <label>Issuer / metadata URL <input id="sso-issuer" placeholder="https://your-org.okta.com"></label>
+    <label>Client ID <input id="sso-client" placeholder="Client ID"></label>
+    <button class="cta" onclick="saveSso()">Save SSO config</button><p id="sso-msg" class="muted"></p>
+    <h3>Global numbers catalog</h3>
+    <button class="secondary" onclick="loadGlobalNumbers()">Load catalog</button><div id="global-list"></div>
+    <h3>Compliance readiness</h3>
+    <button class="secondary" onclick="loadCompliance()">Load readiness</button><div id="compliance-list"></div>
+    <p><a href="/compliance.html">Compliance readiness page</a></p></div>
   </section>
 
   <!-- VOICE -->
@@ -369,8 +440,8 @@
 
 <footer>
   <span class="wordmark"><span class="r">Vox</span><span class="g">The</span><span class="r">Box</span><span class="g">Calling</span><span class="r">Pilot</span></span> — Smarter conversations. Greater results.<br>
-  HIPAA / SOC 2 / SLA are roadmap items, not claims.<br><a href="/referral.html">Referral Program Terms</a>
+  HIPAA / SOC 2 / PCI are readiness items, not certifications. <a href="/compliance.html">Compliance readiness</a><br><a href="/referral.html">Referral Program Terms</a>
 </footer>
-<script src="/app.js?v=8"></script>
+<script src="/app.js?v=9"></script>
 </body>
 </html>

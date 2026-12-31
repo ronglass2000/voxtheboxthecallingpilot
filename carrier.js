@@ -64,7 +64,7 @@ async function telnyxRequest(path, { method = "GET", body } = {}, fetchImpl = fe
 
 // Outbound call via Telnyx Call Control. clientState carries our
 // customer/call ids through webhooks (base64 JSON, Telnyx convention).
-async function createOutboundCall({ to, customerId, callId, webhookUrl }, fetchImpl = fetch, env = process.env) {
+async function createOutboundCall({ to, customerId, callId, webhookUrl, amd, voicemailDrop }, fetchImpl = fetch, env = process.env) {
   const c = carrierConfig(env);
   if (!carrierConfigured(env)) throw unconfiguredError();
   if (!to) throw Object.assign(new Error("A destination number (to) is required."), { statusCode: 400 });
@@ -75,6 +75,22 @@ async function createOutboundCall({ to, customerId, callId, webhookUrl }, fetchI
     client_state: Buffer.from(JSON.stringify({ customerId: customerId || null, callId: callId || null })).toString("base64"),
   };
   if (webhookUrl) body.webhook_url = webhookUrl;
+  // Answering-machine detection (Telnyx AMD). Config-ready: only sent
+  // when the customer enabled it; carrier charges are buyer-day spend.
+  if (amd && amd.enabled) {
+    body.answering_machine_detection = amd.mode || "detect_beep";
+    body.answering_machine_detection_config = {
+      total_analysis_time_millis: Number(amd.totalAnalysisTimeMillis) || 5000,
+      after_greeting_silence_millis: Number(amd.afterGreetingSilenceMillis) || 800,
+      between_words_silence_millis: Number(amd.betweenWordsSilenceMillis) || 50,
+      greeting_duration_millis: Number(amd.greetingDurationMillis) || 3500,
+      initial_silence_millis: Number(amd.initialSilenceMillis) || 3500,
+      maximum_number_of_words: Number(amd.maximumNumberOfWords) || 5,
+      maximum_word_length_millis: Number(amd.maximumWordLengthMillis) || 3500,
+      silence_threshold: Number(amd.silenceThreshold) || 256,
+    };
+    if (voicemailDrop) body.client_state = Buffer.from(JSON.stringify({ customerId: customerId || null, callId: callId || null, voicemailDrop })).toString("base64");
+  }
   const data = await telnyxRequest("/calls", { method: "POST", body }, fetchImpl, env);
   const call = data.data || {};
   return { callControlId: call.call_control_id || null, callLegId: call.call_leg_id || null, status: "initiated", to: String(to), from: c.fromNumber };
@@ -128,7 +144,8 @@ function parseCallEvent(payload) {
     to: p.to || null,
     hangupCause: p.hangup_cause || null,
     durationSeconds,
-    customerId: state.customerId || null,
+    customerId: state.customerId || null, voicemailDrop: state.voicemailDrop || null,
+    amdResult: p.result || p.detection_result || (p.answering_machine_detection && p.answering_machine_detection.result) || null,
     callId: state.callId || p.call_control_id || null,
     ended: /hangup|ended|completed/i.test(data.event_type || ""),
     answered: /answered/i.test(data.event_type || ""),
@@ -210,7 +227,41 @@ async function supervisorJoin(callControlId, mode, supervisorCallControlId, conf
   return { ok: true, action: mode, supervisorRole: role, conferenceId: confId };
 }
 
-module.exports = { answerInbound, startRecording, stopRecording, callAction, createConference, conferenceAction, transferCall, holdMuteCall, supervisorJoin, SUPERVISOR_ROLES,
+// SMS via Telnyx Messaging. Spend guard lives in server.js: this is
+// only called when the customer enabled SMS and a messaging profile
+// is configured (buyer money). No profile = no send, honest error.
+function messagingConfig(env = process.env) {
+  return { profileId: env.TELNYX_MESSAGING_PROFILE_ID || env.PLATFORM_CARRIER_MESSAGING_PROFILE_ID || "",
+    fromNumber: env.TELNYX_SMS_FROM_NUMBER || carrierConfig(env).fromNumber || "" };
+}
+async function sendSms({ to, text, from }, fetchImpl = fetch, env = process.env) {
+  const c = carrierConfig(env); const m = messagingConfig(env);
+  if (!c.apiKey) throw unconfiguredError();
+  if (!m.profileId) throw Object.assign(new Error("SMS is config-ready but no Telnyx messaging profile is set yet (TELNYX_MESSAGING_PROFILE_ID). Message saved as queued, nothing sent or charged."), { statusCode: 503, code: "sms_not_configured" });
+  if (!to || !text) throw Object.assign(new Error("SMS destination and text are required."), { statusCode: 400 });
+  const data = await telnyxRequest("/messages", { method: "POST",
+    body: { from: from || m.fromNumber, to: String(to), text: String(text).slice(0, 1600), messaging_profile_id: m.profileId } }, fetchImpl, env);
+  const d = data.data || {};
+  return { ok: true, carrierId: d.id || null, status: d.to && d.to[0] ? d.to[0].status : "queued" };
+}
+function parseMessageEvent(payload) {
+  const data = (payload && payload.data) || {}; const p = data.payload || {};
+  const addr = (v) => Array.isArray(v) ? (v[0] && (v[0].phone_number || v[0])) : (v && (v.phone_number || v));
+  return { eventType: data.event_type || null, carrierId: p.id || null,
+    from: addr(p.from) || null, to: addr(p.to) || null,
+    text: p.text || p.body || "", direction: p.direction || (/received/i.test(data.event_type || "") ? "inbound" : "outbound"),
+    status: (Array.isArray(p.to) && p.to[0] && p.to[0].status) || p.status || null };
+}
+// Voicemail drop: play a recorded file or speak text, then hang up.
+async function dropVoicemail(callControlId, { audioUrl, text, voice } = {}, fetchImpl, env) {
+  if (!callControlId) throw Object.assign(new Error("Live call not found for voicemail drop."), { statusCode: 404 });
+  if (audioUrl) await callAction(callControlId, "playback_start", { audio_url: audioUrl }, fetchImpl, env);
+  else if (text) await callAction(callControlId, "speak", { payload: String(text).slice(0, 1000), voice: voice || "female", language: "en-US" }, fetchImpl, env);
+  else throw Object.assign(new Error("Voicemail drop needs an audio URL or message text."), { statusCode: 400 });
+  return { ok: true, action: "voicemail_drop", via: audioUrl ? "audio" : "speak" };
+}
+
+module.exports = { sendSms, parseMessageEvent, messagingConfig, dropVoicemail, answerInbound, startRecording, stopRecording, callAction, createConference, conferenceAction, transferCall, holdMuteCall, supervisorJoin, SUPERVISOR_ROLES,
   carrierConfig, carrierConfigured, carrierStatus,
   createOutboundCall, getCallStatus, verifyTelnyxWebhook, parseCallEvent,
 };

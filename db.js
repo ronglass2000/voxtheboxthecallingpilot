@@ -94,6 +94,16 @@ const TABLES_SQL = {
     id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, agent_id TEXT NOT NULL,
     skill TEXT NOT NULL, level INTEGER NOT NULL DEFAULT 1,
     UNIQUE (customer_id, agent_id, skill))`,
+  inbox_messages: `CREATE TABLE IF NOT EXISTS inbox_messages (
+    id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, channel TEXT NOT NULL,
+    direction TEXT NOT NULL DEFAULT 'inbound', from_addr TEXT, to_addr TEXT,
+    subject TEXT, body TEXT, status TEXT NOT NULL DEFAULT 'new',
+    carrier_id TEXT, lead_id TEXT, assigned_agent_id TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+  vox_records: `CREATE TABLE IF NOT EXISTS vox_records (
+    id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, kind TEXT NOT NULL,
+    ref_id TEXT, status TEXT NOT NULL DEFAULT 'active', data_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
   referral_ledger: `CREATE TABLE IF NOT EXISTS referral_ledger (
     id TEXT PRIMARY KEY, referral_id TEXT NOT NULL, code TEXT NOT NULL,
     referred_customer_id TEXT NOT NULL, referred_email TEXT NOT NULL,
@@ -601,6 +611,36 @@ async function setAgentSkill(customerId,agentId,skill,level){ const id=newId("sk
 async function listAgentSkills(customerId){ const rows=usePostgres?(await pgQuery("SELECT * FROM agent_skills WHERE customer_id=$1 ORDER BY skill,level DESC",[customerId])).rows:sqlRows("SELECT * FROM agent_skills WHERE customer_id=? ORDER BY skill,level DESC",[customerId]);
   return rows.map(r=>({id:r.id,agentId:r.agent_id,skill:r.skill,level:r.level})); }
 
+// --- inbox + generic customer records (WEM/QM/workflows/surveys/etc) ---
+function toMessage(r){return r?{id:r.id,customerId:r.customer_id,channel:r.channel,direction:r.direction,from:r.from_addr,to:r.to_addr,subject:r.subject,body:r.body,status:r.status,carrierId:r.carrier_id,leadId:r.lead_id,assignedAgentId:r.assigned_agent_id,createdAt:r.created_at,updatedAt:r.updated_at}:null;}
+async function addMessage(customerId,m){const id=m.id||newId("msg"),now=new Date().toISOString();
+ const vals=[id,customerId,m.channel||"chat",m.direction||"inbound",m.from||null,m.to||null,m.subject||null,m.body||"",m.status||"new",m.carrierId||null,m.leadId||null,m.assignedAgentId||null,now,now];
+ if(usePostgres) await pgQuery("INSERT INTO inbox_messages (id,customer_id,channel,direction,from_addr,to_addr,subject,body,status,carrier_id,lead_id,assigned_agent_id,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT (id) DO NOTHING",vals);
+ else sqlRun("INSERT OR IGNORE INTO inbox_messages (id,customer_id,channel,direction,from_addr,to_addr,subject,body,status,carrier_id,lead_id,assigned_agent_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",vals);
+ const row=usePostgres?(await pgQuery("SELECT * FROM inbox_messages WHERE id=$1",[id])).rows[0]:sqlRow("SELECT * FROM inbox_messages WHERE id=?",[id]); return toMessage(row);}
+async function listMessages(customerId,channel){const rows=usePostgres?(await pgQuery("SELECT * FROM inbox_messages WHERE customer_id=$1 ORDER BY created_at DESC LIMIT 500",[customerId])).rows:sqlRows("SELECT * FROM inbox_messages WHERE customer_id=? ORDER BY created_at DESC LIMIT 500",[customerId]);
+ return rows.map(toMessage).filter(m=>!channel||m.channel===channel);}
+async function updateMessage(customerId,id,patch){const now=new Date().toISOString();
+ const cur=usePostgres?(await pgQuery("SELECT * FROM inbox_messages WHERE customer_id=$1 AND id=$2",[customerId,id])).rows[0]:sqlRow("SELECT * FROM inbox_messages WHERE customer_id=? AND id=?",[customerId,id]);
+ if(!cur) return null; const status=patch.status||cur.status,agent=patch.assignedAgentId===undefined?cur.assigned_agent_id:patch.assignedAgentId;
+ if(usePostgres) await pgQuery("UPDATE inbox_messages SET status=$1,assigned_agent_id=$2,updated_at=$3 WHERE customer_id=$4 AND id=$5",[status,agent,now,customerId,id]);
+ else sqlRun("UPDATE inbox_messages SET status=?,assigned_agent_id=?,updated_at=? WHERE customer_id=? AND id=?",[status,agent,now,customerId,id]);
+ const row=usePostgres?(await pgQuery("SELECT * FROM inbox_messages WHERE id=$1",[id])).rows[0]:sqlRow("SELECT * FROM inbox_messages WHERE id=?",[id]); return toMessage(row);}
+function toRecord(r){if(!r)return null;let data={};try{data=JSON.parse(r.data_json||"{}");}catch{}return{id:r.id,customerId:r.customer_id,kind:r.kind,refId:r.ref_id,status:r.status,data,createdAt:r.created_at,updatedAt:r.updated_at};}
+async function addRecord(customerId,kind,data,opts={}){const id=opts.id||newId(kind.slice(0,4)),now=new Date().toISOString();
+ const vals=[id,customerId,kind,opts.refId||null,opts.status||"active",JSON.stringify(data||{}),now,now];
+ if(usePostgres) await pgQuery("INSERT INTO vox_records (id,customer_id,kind,ref_id,status,data_json,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",vals);
+ else sqlRun("INSERT INTO vox_records (id,customer_id,kind,ref_id,status,data_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",vals);
+ return getRecord(customerId,id);}
+async function listRecords(customerId,kind){const rows=usePostgres?(await pgQuery("SELECT * FROM vox_records WHERE customer_id=$1 AND kind=$2 ORDER BY created_at DESC LIMIT 500",[customerId,kind])).rows:sqlRows("SELECT * FROM vox_records WHERE customer_id=? AND kind=? ORDER BY created_at DESC LIMIT 500",[customerId,kind]);return rows.map(toRecord);}
+async function getRecord(customerId,id){const row=usePostgres?(await pgQuery("SELECT * FROM vox_records WHERE customer_id=$1 AND id=$2",[customerId,id])).rows[0]:sqlRow("SELECT * FROM vox_records WHERE customer_id=? AND id=?",[customerId,id]);return toRecord(row);}
+async function getRecordById(id){const row=usePostgres?(await pgQuery("SELECT * FROM vox_records WHERE id=$1",[id])).rows[0]:sqlRow("SELECT * FROM vox_records WHERE id=?",[id]);return toRecord(row);}
+async function updateRecord(customerId,id,patch){const cur=await getRecord(customerId,id);if(!cur)return null;const now=new Date().toISOString();
+ const data=patch.data?{...cur.data,...patch.data}:cur.data,status=patch.status||cur.status;
+ if(usePostgres) await pgQuery("UPDATE vox_records SET status=$1,data_json=$2,updated_at=$3 WHERE customer_id=$4 AND id=$5",[status,JSON.stringify(data),now,customerId,id]);
+ else sqlRun("UPDATE vox_records SET status=?,data_json=?,updated_at=? WHERE customer_id=? AND id=?",[status,JSON.stringify(data),now,customerId,id]);
+ return getRecord(customerId,id);}
+
 // --- referrals ------------------------------------------------------------
 function toReferralCode(row) {
   if (!row) return null;
@@ -731,4 +771,5 @@ module.exports = {
   updateLedgerStatus, voidLedgerByPayment,
   normalizePhone, addDnc, listDnc, isDnc, removeDnc, addCallback, listCallbacks, updateCallback,
   createQueue, listQueues, addQueueEntry, listQueueEntries, updateQueueEntry, setAgentSkill, listAgentSkills,
+  addMessage, listMessages, updateMessage, addRecord, listRecords, getRecord, getRecordById, updateRecord,
 };

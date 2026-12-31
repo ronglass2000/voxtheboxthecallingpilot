@@ -384,7 +384,10 @@ async function callControlAction(action,extra){ if(!currentCallId) return alert(
   }catch(e){ alert(e.message); } }
 async function supervisorAction(a){ const phone=prompt("Supervisor phone Vox should call in for "+a+" (+1...):"); if(!phone) return;
   await callControlAction(a,{supervisorPhone:phone}); }
-async function workforceForecast(){ try{ const r=await api("/api/calls"); const n=r.calls.length; document.getElementById("forecast-msg").textContent="Calls logged: "+n+". Suggested agents next shift: "+Math.max(1,Math.ceil(n/20))+"."; }catch(e){ document.getElementById("forecast-msg").textContent=e.message; } }
+async function workforceForecast(){ try{ const r=await api("/api/wem/forecast"); const f=r.forecast;
+  document.getElementById("forecast-msg").textContent="Calls in history: "+f.totalCalls+" · AHT "+f.ahtSeconds+"s · peak agents needed: "+f.peakAgentsNeeded+
+  (f.hours.length?" · "+f.hours.map(h=>h.hourUtc+":00 UTC "+h.forecastCallsPerHour+"/hr -> "+h.agentsNeeded+" agents").join("; "):" · no call history yet, forecast builds from your real calls.");
+ }catch(e){ document.getElementById("forecast-msg").textContent=e.message; } }
 
 async function aiDial(){ if(!document.getElementById("ai-dial").checked) return alert("Check AI Dial first."); try{ const r=await api("/api/leads"); const lead=(r.leads||r||[])[0]; if(!lead){document.getElementById("ai-dial-msg").textContent="No leads loaded.";return;} const res=await api("/api/calls/outbound",{method:"POST",body:JSON.stringify({to:lead.phone,name:lead.name})}); document.getElementById("ai-dial-msg").textContent="AI Dial calling leads, hot call passes to supervisor if no agents — "+(lead.name||lead.phone)+" — "+(res.status||"initiated"); }catch(e){ document.getElementById("ai-dial-msg").textContent=e.message; } }
 
@@ -450,3 +453,101 @@ async function assignQueueEntry(id){ try{ const r=await api("/api/queues/entries
   alert("Assigned to "+r.agent.name+" (skill level "+r.skillLevel+")."); loadQueues(); }catch(e){ alert(e.message); } }
 async function addQueue(){ try{ await api("/api/queues",{method:"POST",body:JSON.stringify({name:document.getElementById("queue-name").value,skill:document.getElementById("queue-skill").value,priority:Number(document.getElementById("queue-priority").value)||5,virtualHold:true})}); loadQueues(); }catch(e){ alert(e.message); } }
 async function addDncNumber(){ try{ await api("/api/dnc",{method:"POST",body:JSON.stringify({phone:document.getElementById("dnc-phone").value,reason:"manual"})}); loadQueues(); }catch(e){ alert(e.message); } }
+
+// --- Five9-parity expansion UI (inbox/CRM/WEM/QM/speech/workflows/etc) ---
+async function loadInbox(){ try{ const r=await api("/api/inbox");
+  document.getElementById("sms-enabled").checked=Boolean(r.sms.enabled);
+  document.getElementById("inbox-msg").textContent=r.sms.note+" Webhook: "+r.sms.webhookUrl;
+  document.getElementById("inbox-list").innerHTML=r.messages.length?r.messages.map(m=>"<p><strong>"+esc(m.channel)+"</strong> "+esc(m.direction)+" — "+esc(m.from||"")+" -> "+esc(m.to||"")+" — "+esc(m.status)+"<br>"+esc(m.subject||"")+" "+esc(m.body||"")+"</p>").join(""):"<p class='muted'>No messages yet.</p>";
+ }catch(e){ document.getElementById("inbox-list").textContent=e.message; } }
+async function sendInbox(){ try{ const r=await api("/api/inbox/send",{method:"POST",body:JSON.stringify({
+  channel:document.getElementById("inbox-channel").value,to:document.getElementById("inbox-to").value,
+  subject:document.getElementById("inbox-subject").value,body:document.getElementById("inbox-body").value})});
+  document.getElementById("inbox-msg").textContent="Saved: "+r.message.status+(r.note?" — "+r.note:""); loadInbox();
+ }catch(e){ document.getElementById("inbox-msg").textContent=e.message; } }
+async function saveSmsConfig(){ try{ await api("/api/inbox/sms-config",{method:"PUT",body:JSON.stringify({enabled:document.getElementById("sms-enabled").checked})});
+  document.getElementById("inbox-msg").textContent="SMS setting saved."; }catch(e){ alert(e.message); } }
+async function saveCrm(){ try{ const r=await api("/api/crm/config",{method:"PUT",body:JSON.stringify({
+  provider:document.getElementById("crm-provider").value,instanceUrl:document.getElementById("crm-instance").value,
+  webhookUrl:document.getElementById("crm-webhook").value,apiKey:document.getElementById("crm-key").value,
+  token:document.getElementById("crm-key").value})});
+  document.getElementById("crm-msg").textContent="CRM config saved: "+JSON.stringify(r.crm);
+ }catch(e){ document.getElementById("crm-msg").textContent=e.message; } }
+async function screenPop(){ try{ const r=await api("/api/crm/screen-pop?phone="+encodeURIComponent(document.getElementById("pop-phone").value));
+  document.getElementById("pop-list").innerHTML="<p><strong>"+esc(r.pop.title)+"</strong> "+esc(r.pop.phone||"")+" "+esc(r.pop.email||"")+"</p>"+
+   "<p>Recent calls: "+r.recentCalls.length+" · Recent messages: "+r.recentMessages.length+"</p>"+
+   r.recentCalls.map(c=>"<p>"+esc(c.direction)+" "+esc(c.status)+" "+esc(c.outcome||"")+"</p>").join("");
+ }catch(e){ document.getElementById("pop-list").textContent=e.message; } }
+async function addSchedule(){ try{ await api("/api/wem/schedules",{method:"POST",body:JSON.stringify({
+  agentId:document.getElementById("sched-agent").value,day:document.getElementById("sched-day").value,
+  start:document.getElementById("sched-start").value,end:document.getElementById("sched-end").value})}); loadSchedules();
+ }catch(e){ alert(e.message); } }
+async function loadSchedules(){ try{ const r=await api("/api/wem/schedules");
+  document.getElementById("schedules-list").innerHTML="<h4>Schedules</h4>"+
+   (r.schedules.length?r.schedules.map(x=>"<p>"+esc(x.data.agentName||x.data.agentId)+" — "+esc(x.data.day)+" "+esc(x.data.start)+"-"+esc(x.data.end)+"</p>").join(""):"<p class='muted'>No schedules yet.</p>")+
+   "<h4>Adherence</h4>"+(r.adherence.length?r.adherence.slice(0,20).map(x=>"<p>"+esc(x.data.agentId)+" — "+esc(x.data.state)+" — adherent: "+esc(String(x.data.adherent))+"</p>").join(""):"<p class='muted'>No check-ins yet.</p>");
+ }catch(e){ document.getElementById("schedules-list").textContent=e.message; } }
+async function analyzeTranscriptUi(){ try{ const r=await api("/api/analytics/transcript",{method:"POST",
+  body:JSON.stringify({transcript:document.getElementById("transcript-text").value})});
+  const a=r.analysis; document.getElementById("transcript-msg").textContent=
+   "Sentiment: "+a.sentiment+" ("+a.sentimentScore+") · Agent talk: "+(a.agentTalkRatio===null?"n/a":a.agentTalkRatio+"%")+
+   " · Keywords: "+JSON.stringify(a.keywords)+" · Questions: "+a.questions; loadTranscripts();
+ }catch(e){ document.getElementById("transcript-msg").textContent=e.message; } }
+async function loadTranscripts(){ try{ const r=await api("/api/analytics/transcripts");
+  document.getElementById("transcripts-list").innerHTML=r.transcripts.length?r.transcripts.map(x=>"<p>"+esc(String(x.createdAt).slice(0,16))+" — "+esc(x.analysis.sentiment)+" — keywords "+esc(JSON.stringify(x.analysis.keywords))+"</p>").join(""):"<p class='muted'>No transcript analyses yet.</p>";
+ }catch(e){ document.getElementById("transcripts-list").textContent=e.message; } }
+async function addScorecard(){ try{ const v=id=>Number(document.getElementById(id).value)||0;
+  const r=await api("/api/qm/scorecards",{method:"POST",body:JSON.stringify({agentName:document.getElementById("qm-agent").value,
+   transcript:document.getElementById("transcript-text").value,
+   scores:{greeting:v("qm-greeting"),empathy:v("qm-empathy"),accuracy:v("qm-accuracy"),compliance:v("qm-compliance"),closing:v("qm-closing")}})});
+  alert("Scorecard saved: "+r.data.total+"/100 — "+r.data.coaching); loadScorecards();
+ }catch(e){ alert(e.message); } }
+async function loadScorecards(){ try{ const r=await api("/api/qm/scorecards");
+  document.getElementById("qm-list").innerHTML="<p>Average: "+(r.averageScore===null?"n/a":r.averageScore+"/100")+"</p>"+
+   r.scorecards.map(x=>"<p>"+esc(x.data.agentName||"Agent")+" — "+x.data.total+"/100 — "+esc(x.data.coaching||"")+"</p>").join("");
+ }catch(e){ document.getElementById("qm-list").textContent=e.message; } }
+async function loadInteractions(){ try{ const r=await api("/api/interactions");
+  document.getElementById("interactions-list").innerHTML=r.interactions.length?r.interactions.slice(0,50).map(x=>"<p><strong>"+esc(x.kind)+"</strong> "+esc(String(x.at||"").slice(0,16).replace("T"," "))+" — "+esc(x.name||x.from||x.to||"")+" "+esc(x.status||x.outcome||"")+" "+esc(x.body||"")+"</p>").join(""):"<p class='muted'>No interactions yet.</p>";
+ }catch(e){ document.getElementById("interactions-list").textContent=e.message; } }
+async function loadPacing(){ try{ const r=await api("/api/dialer/pacing"); const x=r.pacing;
+  document.getElementById("pacing-msg").textContent="Answer rate "+x.answerRate+"% · Abandon "+x.abandonRate+"% (cap "+x.maxAbandonRate+"%) · Lines/agent "+x.linesPerAgent+" · "+x.note;
+ }catch(e){ document.getElementById("pacing-msg").textContent=e.message; } }
+async function saveAmd(){ try{ const r=await api("/api/dialer/amd",{method:"PUT",body:JSON.stringify({
+  enabled:document.getElementById("amd-enabled").checked,voicemailDropText:document.getElementById("amd-text").value,dropOnMachine:true})});
+  document.getElementById("amd-msg").textContent="AMD saved: "+JSON.stringify(r.amd);
+ }catch(e){ document.getElementById("amd-msg").textContent=e.message; } }
+async function addWorkflow(){ try{ await api("/api/workflows",{method:"POST",body:JSON.stringify({
+  name:document.getElementById("wf-name").value,trigger:document.getElementById("wf-trigger").value,
+  condition:{disposition:document.getElementById("wf-disposition").value||undefined},
+  action:{type:document.getElementById("wf-action").value,delayMinutes:60,template:"Hi {name}, following up."}})}); loadWorkflows();
+ }catch(e){ alert(e.message); } }
+async function loadWorkflows(){ try{ const r=await api("/api/workflows");
+  document.getElementById("workflows-list").innerHTML=(r.workflows.length?r.workflows.map(x=>"<p>"+esc(x.data.name)+" — "+esc(x.data.trigger)+" -> "+esc(x.data.action.type)+" — "+esc(x.status)+"</p>").join(""):"<p class='muted'>No workflows yet.</p>")+
+   "<h4>Recent runs</h4>"+r.runs.slice(0,10).map(x=>"<p>"+esc(x.data.trigger)+" — "+esc(x.data.result)+"</p>").join("");
+ }catch(e){ document.getElementById("workflows-list").textContent=e.message; } }
+async function addSurvey(){ try{ const r=await api("/api/surveys",{method:"POST",body:JSON.stringify({name:document.getElementById("survey-name").value})});
+  alert("Survey created. Respond URL: "+r.respondUrl); loadSurveys(); }catch(e){ alert(e.message); } }
+async function loadSurveys(){ try{ const r=await api("/api/surveys");
+  document.getElementById("surveys-list").innerHTML=r.surveys.length?r.surveys.map(x=>"<p>"+esc(x.data.name)+" — "+x.responses.length+" responses<br>"+esc(x.respondUrl)+"</p>").join(""):"<p class='muted'>No surveys yet.</p>";
+ }catch(e){ document.getElementById("surveys-list").textContent=e.message; } }
+async function addPaymentLink(){ try{ const r=await api("/api/payment-links",{method:"POST",body:JSON.stringify({
+  amount:Number(document.getElementById("pay-amount").value),description:document.getElementById("pay-desc").value})});
+  alert("Payment link: "+r.data.url); loadPaymentLinks(); }catch(e){ alert(e.message); } }
+async function loadPaymentLinks(){ try{ const r=await api("/api/payment-links");
+  document.getElementById("pay-list").innerHTML="<p class='muted'>"+esc(r.note)+"</p>"+
+   (r.paymentLinks.length?r.paymentLinks.map(x=>"<p>$"+(x.data.amountCents/100).toFixed(2)+" — "+esc(x.data.description)+" — <a href='"+esc(x.data.url)+"'>"+esc(x.data.url)+"</a></p>").join(""):"<p class='muted'>No payment links yet.</p>");
+ }catch(e){ document.getElementById("pay-list").textContent=e.message; } }
+async function saveSso(){ try{ const r=await api("/api/sso/config",{method:"PUT",body:JSON.stringify({
+  protocol:"oidc",issuer:document.getElementById("sso-issuer").value,clientId:document.getElementById("sso-client").value})});
+  document.getElementById("sso-msg").textContent="SSO "+r.status+" — "+JSON.stringify(r.sso);
+ }catch(e){ document.getElementById("sso-msg").textContent=e.message; } }
+async function loadGlobalNumbers(){ try{ const r=await api("/api/global-numbers");
+  document.getElementById("global-list").innerHTML="<p class='muted'>"+esc(r.note)+"</p>"+
+   r.catalog.map(x=>"<p>"+esc(x.country)+" "+esc(x.code)+" — "+esc(x.types.join(", "))+" — "+esc(x.status)+"</p>").join("");
+ }catch(e){ document.getElementById("global-list").textContent=e.message; } }
+async function loadCompliance(){ try{ const r=await api("/api/compliance");
+  document.getElementById("compliance-list").innerHTML="<p><strong>"+esc(r.statement)+"</strong></p>"+
+   "<h4>Built</h4>"+r.built.map(x=>"<p>"+esc(x)+"</p>").join("")+
+   "<h4>Config-ready</h4>"+r.configReady.map(x=>"<p>"+esc(x)+"</p>").join("")+
+   "<h4>Needs audit / buyer setup</h4>"+r.needsAuditOrBuyerSetup.map(x=>"<p>"+esc(x)+"</p>").join("");
+ }catch(e){ document.getElementById("compliance-list").textContent=e.message; } }

@@ -284,8 +284,99 @@ async function t(name, fn) {
     assert.ok(!js.includes('alert("Supervisor '), "supervisor shell alert gone");
     assert.ok(!js.includes('" ready on live call")'), "callControl shell alert gone");
     for (const x of ["voxSound","incoming","outgoing","connected","disposition","hangup","ai-passed","toggleVoxSound","vox_sound_muted","AudioContext","loadReports","loadQueues"]) assert.ok(js.includes(x), x);
-    for (const x of ["vox-sound-toggle","Download call log CSV","Do Not Call","Virtual hold","app.js?v=8"]) assert.ok(home.includes(x), x);
+    for (const x of ["vox-sound-toggle","Download call log CSV","Do Not Call","Virtual hold","app.js?v=9"]) assert.ok(home.includes(x), x);
     assert.ok(!srv.includes("/api/owner/recordings"), "owner still no recordings");
+  });
+
+  await t("parity2: inbox SMS/chat/email DB, scoped, STOP/workflow records", async () => {
+    const u3 = await db.createUser({ businessName:"Inbox Co", email:"inbox@example.com", passwordHash:"x" });
+    const m1 = await db.addMessage(u3.id, { channel:"sms", direction:"inbound", from:"+12125550111", to:"+12125550222", body:"hello", status:"new" });
+    await db.addMessage(u3.id, { channel:"chat", direction:"inbound", from:"Visitor", body:"pricing?", status:"new" });
+    await db.addMessage(u3.id, { channel:"email", direction:"outbound", to:"a@example.com", subject:"Hi", body:"body", status:"queued_config_needed" });
+    assert.strictEqual((await db.listMessages(u3.id)).length, 3);
+    assert.strictEqual((await db.listMessages(u3.id, "sms")).length, 1);
+    assert.strictEqual((await db.updateMessage(u3.id, m1.id, { status:"read" })).status, "read");
+    assert.strictEqual((await db.listMessages(user.id)).length, 0);
+    const ev = carrier.parseMessageEvent({ data:{ event_type:"message.received", payload:{
+      id:"msg1", from:{phone_number:"+12125550111"}, to:[{phone_number:"+12125550222",status:"received"}], text:"STOP", direction:"inbound" } } });
+    assert.strictEqual(ev.from, "+12125550111"); assert.strictEqual(ev.text, "STOP");
+    // SMS spend guard: no messaging profile = honest refusal, no fetch send
+    await assert.rejects(() => carrier.sendSms({ to:"+12125550111", text:"hi" },
+      async () => { throw new Error("must not fetch"); },
+      { TELNYX_API_KEY:"k", TELNYX_CONNECTION_ID:"c", TELNYX_FROM_NUMBER:"+12125550222" }),
+      (e) => e.code === "sms_not_configured");
+    const seen=[]; const mock=async(url,opts)=>{seen.push({url,body:JSON.parse(opts.body)});return{ok:true,json:async()=>({data:{id:"sms9",to:[{status:"queued"}]}})};};
+    const sent = await carrier.sendSms({ to:"+12125550111", text:"hi" }, mock,
+      { TELNYX_API_KEY:"k", TELNYX_CONNECTION_ID:"c", TELNYX_FROM_NUMBER:"+12125550222", TELNYX_MESSAGING_PROFILE_ID:"prof1" });
+    assert.strictEqual(sent.carrierId, "sms9"); assert.ok(seen[0].url.endsWith("/messages"));
+    assert.strictEqual(seen[0].body.messaging_profile_id, "prof1");
+  });
+
+  await t("parity2: AMD config in outbound + voicemail drop + amd parse (mock)", async () => {
+    const env = { TELNYX_API_KEY:"k", TELNYX_CONNECTION_ID:"conn1", TELNYX_FROM_NUMBER:"+15550002222" };
+    const seen=[]; const mock=async(url,opts)=>{seen.push({url,body:JSON.parse(opts.body||"{}")});return{ok:true,json:async()=>({data:{call_control_id:"ccA",call_leg_id:"legA"}})};};
+    await carrier.createOutboundCall({ to:"+12125550111", customerId:"cusA", callId:"callA",
+      amd:{ enabled:true, mode:"detect_beep" }, voicemailDrop:{ text:"Please call back" } }, mock, env);
+    assert.strictEqual(seen[0].body.answering_machine_detection, "detect_beep");
+    assert.ok(seen[0].body.answering_machine_detection_config.total_analysis_time_millis > 0);
+    assert.strictEqual(JSON.parse(Buffer.from(seen[0].body.client_state,"base64").toString()).voicemailDrop.text, "Please call back");
+    const ev = carrier.parseCallEvent({ data:{ event_type:"call.machine.detection.ended", payload:{
+      call_control_id:"ccA", result:"machine",
+      client_state:Buffer.from(JSON.stringify({customerId:"cusA",voicemailDrop:{text:"hi"}})).toString("base64") } } });
+    assert.strictEqual(ev.amdResult, "machine"); assert.strictEqual(ev.voicemailDrop.text, "hi");
+    const drop = await carrier.dropVoicemail("ccA", { text:"Please call back" }, mock, env);
+    assert.strictEqual(drop.via, "speak"); assert.ok(seen.some(x=>x.url.endsWith("/actions/speak")));
+    await assert.rejects(() => carrier.dropVoicemail("ccA", {}, mock, env), /audio URL or message/);
+  });
+
+  await t("parity2: speech analytics, pacing abandon guard, WEM forecast", async () => {
+    const srv = require("../server");
+    const a = srv.analyzeTranscript("Agent: Hello, great to help. What is your budget?\nCustomer: The price is expensive and I want to cancel. This is a problem.");
+    assert.ok(a.agentTalkRatio > 0 && a.customerTalkRatio > 0);
+    assert.strictEqual(a.keywords.price >= 1, true); assert.ok(a.keywords.cancel >= 1);
+    assert.strictEqual(a.sentiment, "negative"); assert.ok(a.questions >= 1);
+    const calls = Array.from({length:100},(_,i)=>({ durationSeconds: i<50?120:0,
+      status: i<50?"completed":"initiated", outcome: i>=96?"abandoned":null,
+      createdAt:"2026-12-31T15:00:00.000Z" }));
+    const pace = srv.pacingPlan(calls, { agents:5 });
+    assert.strictEqual(pace.abandonRate, 4); assert.strictEqual(pace.predictiveAllowed, false);
+    assert.strictEqual(pace.linesPerAgent, 1); assert.strictEqual(pace.guard, "abandon_guard");
+    const paceOk = srv.pacingPlan(calls.slice(0,50), { agents:5 });
+    assert.strictEqual(paceOk.predictiveAllowed, true);
+    const fc = srv.forecastWem(calls, { historyDays:1, ahtSeconds:300, occupancy:0.85 });
+    assert.strictEqual(fc.hours[0].hourUtc, 15); assert.ok(fc.peakAgentsNeeded >= 1);
+  });
+
+  await t("parity2: records WEM/QM/workflow/survey/payment/global + server/UI wiring, honest compliance", async () => {
+    const u4 = await db.createUser({ businessName:"Records Co", email:"records@example.com", passwordHash:"x" });
+    const sched = await db.addRecord(u4.id, "schedule", { agentId:"ag1", day:"2026-12-31", start:"09:00", end:"17:00" });
+    assert.strictEqual((await db.listRecords(u4.id, "schedule")).length, 1);
+    assert.strictEqual((await db.getRecord(u4.id, sched.id)).data.start, "09:00");
+    assert.strictEqual((await db.listRecords(user.id, "schedule")).length, 0);
+    const survey = await db.addRecord(u4.id, "survey", { name:"Post-call", questions:["Rate 1-5?"] });
+    assert.strictEqual((await db.getRecordById(survey.id)).customerId, u4.id);
+    const upd = await db.updateRecord(u4.id, survey.id, { status:"paused", data:{ name:"Paused survey" } });
+    assert.strictEqual(upd.status, "paused"); assert.strictEqual(upd.data.name, "Paused survey");
+    // secure payment link: unconfigured billing refuses honestly (no fake link)
+    await assert.rejects(() => billing.createSecurePaymentLink({ amountCents:2500, description:"x" }), /not set up|disabled/);
+    const srv = fs.readFileSync("server.js","utf8"), js = fs.readFileSync("public/app.js","utf8"),
+          home = fs.readFileSync("public/index.html","utf8"), comp = fs.readFileSync("public/compliance.html","utf8");
+    for (const x of ["/api/inbox","/webhooks/telnyx/messages/","sms STOP","/api/chat/","/api/crm/screen-pop","/api/crm/webhook/",
+      "salesforce","hubspot","zoho","/api/wem/forecast","/api/wem/schedules","/api/wem/adherence","/api/qm/scorecards",
+      "/api/analytics/transcript","/api/dialer/amd","/api/dialer/pacing","abandon_guard","/api/workflows","runWorkflows",
+      "/api/surveys","/api/payment-links","/api/sso/config","sso_not_configured","/api/compliance","/api/global-numbers",
+      "/api/interactions","voicemail_drop","predictive"]) assert.ok(srv.includes(x), x);
+    for (const x of ["loadInbox","sendInbox","screenPop","addSchedule","analyzeTranscriptUi","addScorecard",
+      "loadInteractions","loadPacing","saveAmd","addWorkflow","addSurvey","addPaymentLink","saveSso","loadGlobalNumbers","loadCompliance"])
+      assert.ok(js.includes(x), x);
+    for (const x of ["Omnichannel Inbox","Screen-Pop","Workforce — forecast","Speech Analytics","Predictive pacing",
+      "Workflow automation","Post-call survey","Secure payment link","SSO config","Global numbers","compliance.html","app.js?v=9"])
+      assert.ok(home.includes(x), x);
+    assert.ok(comp.includes("NOT HIPAA, SOC 2, or PCI certified"));
+    assert.ok(!comp.includes("HIPAA certified</") && !home.includes("HIPAA certified"));
+    assert.ok(fs.readFileSync("public/sitemap.xml","utf8").includes("compliance.html"));
+    assert.ok(!srv.includes("/api/owner/recordings"), "owner still no recordings");
+    assert.ok(home.includes("$129") && home.includes("$112"), "pricing unchanged");
   });
 
   fs.unlinkSync(process.env.SQLITE_FILE);

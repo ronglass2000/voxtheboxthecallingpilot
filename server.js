@@ -225,6 +225,12 @@ app.post("/webhooks/telnyx", express.raw({ type: "application/json" }), async (r
     const event = carrier.parseCallEvent(payload);
     // Auto-answer incoming: no Answer tap for the agent, only disposition.
     if (event.direction === "incoming" && /initiated/i.test(event.eventType || "")) await carrier.answerInbound(event.callControlId);
+    // AMD: machine detected -> voicemail drop (if configured) else hang up.
+    if (/machine\.detection|machine_detection/i.test(event.eventType || "") && /machine/i.test(event.amdResult || "")) {
+      const drop = event.voicemailDrop || {};
+      if (drop.text || drop.audioUrl) { try { await carrier.dropVoicemail(event.callControlId, drop); } catch {} }
+      else if (event.callControlId) { try { await carrier.callAction(event.callControlId, "hangup", {}); } catch {} }
+    }
     // Recording starts when the call is answered (inbound + outbound).
     if (event.answered && event.callControlId) await carrier.startRecording(event.callControlId);
     if (event.ended && event.callControlId) await carrier.stopRecording(event.callControlId);
@@ -254,6 +260,33 @@ app.post("/webhooks/telnyx", express.raw({ type: "application/json" }), async (r
   } catch (err) {
     return res.status(err.statusCode || 400).json({ error: err.message });
   }
+});
+
+
+// Telnyx Messaging webhook: inbound SMS into that customer's inbox.
+// Per-customer URL is shown in Inbox (SMS config). Signature verified
+// when TELNYX_PUBLIC_KEY is set, same as call webhooks.
+app.post("/webhooks/telnyx/messages/:customerId", express.raw({ type: "application/json" }), async (req, res) => {
+  try {
+    const cfg = carrier.carrierConfig();
+    if (cfg.publicKey) {
+      const check = carrier.verifyTelnyxWebhook(req.body, req.headers["telnyx-signature-ed25519"], req.headers["telnyx-timestamp"], cfg.publicKey);
+      if (!check.verified) return res.status(401).json({ error: "Invalid Telnyx webhook signature." });
+    }
+    const user = await db.getUserById(req.params.customerId);
+    if (!user) return res.status(404).json({ error: "Business not found." });
+    let payload = {}; try { payload = JSON.parse(req.body.toString("utf8") || "{}"); } catch { return res.status(400).json({ error: "Invalid JSON." }); }
+    const ev = carrier.parseMessageEvent(payload);
+    const msg = await db.addMessage(user.id, { channel: "sms", direction: ev.direction || "inbound",
+      from: ev.from, to: ev.to, body: ev.text, status: ev.direction === "inbound" ? "new" : (ev.status || "sent"),
+      carrierId: ev.carrierId });
+    if (ev.direction === "inbound") {
+      // STOP keyword -> DNC, standard SMS opt-out.
+      if (/^\s*stop\b/i.test(ev.text || "") && ev.from) await db.addDnc(user.id, { phone: ev.from, reason: "sms STOP" });
+      await runWorkflows(user.id, "message_received", { channel: "sms", body: ev.text, phone: ev.from });
+    }
+    return res.json({ received: true, messageId: msg.id, eventType: ev.eventType });
+  } catch (err) { return res.status(err.statusCode || 400).json({ error: err.message }); }
 });
 
 app.use(express.json({ limit: "1mb" }));
@@ -642,7 +675,11 @@ app.post("/api/calls/:id/disposition", requireCustomer, async (req, res) => {
   if (plan.dnc && phone) { await db.addDnc(req.user.id, { phone, reason: "disposition: " + disposition }); dncAdded = true; }
   if (plan.callback && phone) callback = await db.addCallback(req.user.id,
     { phone, name: call.name, reason: "redial: " + disposition, dueAt: plan.dueAt, callId: call.id });
-  res.json({ ok: true, call, disposition, dncAdded, callback });
+  const workflowRuns = await runWorkflows(req.user.id, "disposition",
+    { disposition, phone, name: call.name, callId: call.id });
+  const crm = await crmOutbound(req.user.id, "call_disposition",
+    { disposition, phone, name: call.name, callId: call.id, direction: call.direction });
+  res.json({ ok: true, call, disposition, dncAdded, callback, workflowRuns, crm });
 });
 
 // DNC list + scrub check
@@ -740,6 +777,8 @@ app.post("/api/calls/:id/control", requireCustomer, async (req, res) => {
         callId: db.newId("sup"), webhookUrl: PUBLIC_BASE_URL ? PUBLIC_BASE_URL + "/webhooks/telnyx" : undefined });
       return res.json(await carrier.supervisorJoin(call.carrierCallId, action, leg.callControlId, b.conferenceId));
     }
+    if (action === "voicemail_drop" || action === "voicemail-drop")
+      return res.json(await carrier.dropVoicemail(call.carrierCallId, { audioUrl: b.audioUrl, text: b.text }));
     if (action === "hangup") { await carrier.callAction(call.carrierCallId, "hangup", {}); return res.json({ ok: true, action }); }
     return res.status(400).json({ error: "Unknown control action: " + action });
   } catch (err) { res.status(err.statusCode || 502).json({ error: err.message, honest: "Carrier did not confirm this control on a live call." }); }
@@ -786,10 +825,21 @@ app.post("/api/calls/outbound", requireCustomer, async (req, res) => {
     const win = callingWindow(to);
     if (!win.allowed && !(req.body || {}).overrideCallingHours)
       return res.status(403).json({ error: win.note + " Call blocked; supervisor can override.", code: "outside_calling_hours", callingWindow: win });
+    // Predictive pacing guard: abandon rate over the cap pauses
+    // predictive mode (1 line/agent) — power/preview/manual still work.
+    if (/predictive/i.test(String((req.body || {}).mode || ""))) {
+      const pacing = pacingPlan(await db.listCalls(req.user.id), { agents: (req.body || {}).agents });
+      if (!pacing.predictiveAllowed)
+        return res.status(429).json({ error: pacing.note, code: "abandon_guard", pacing });
+    }
+    const amdCfg = await customerConfig(req.user.id, "amd_config", {});
     const callId = db.newId("call");
     const result = await carrier.createOutboundCall({
       to, customerId: req.user.id, callId,
       webhookUrl: PUBLIC_BASE_URL ? PUBLIC_BASE_URL + "/webhooks/telnyx" : undefined,
+      amd: amdCfg.enabled ? amdCfg : null,
+      voicemailDrop: amdCfg.enabled && amdCfg.dropOnMachine
+        ? { text: amdCfg.voicemailDropText || null, audioUrl: amdCfg.voicemailDropAudioUrl || null } : null,
     });
     await db.logCall(req.user.id, { id: callId, direction: "outbound", to, name, notes, status: result.status || "initiated", carrierCallId: result.callControlId || result.id || null });
     res.status(201).json({ ...result, callId, name: name || null, notes: notes || null, demo: false });
@@ -839,6 +889,456 @@ app.post("/api/ai/reply", requireCustomer, async (req, res) => {
 });
 
 app.post("/api/quality", requireCustomer, async (req,res)=>{ const b=req.body||{}; res.json(await ai.generateReply({message:"Score this call for quality 1-10 and give coaching notes: "+String(b.transcript||b.notes||"").slice(0,4000),context:"Quality scoring, coaching only"})); });
+
+// --- Five9-parity expansion (Ron Dec 31): inbox, CRM, WEM/QM, speech
+// analytics, AMD/voicemail drop, predictive pacing, workflows, surveys,
+// secure payment links, SSO config, compliance readiness, global numbers.
+// Real where code can be real; config-ready + honest where buyer money,
+// an IdP, or certification is required. No cert claims, no fake sync.
+function maskConfig(cfg, secretKeys) {
+  const out = { ...(cfg || {}) };
+  for (const k of secretKeys || ["apiKey", "clientSecret", "token", "password"]) {
+    if (out[k]) out[k] = "••••" + String(out[k]).slice(-4);
+  }
+  return out;
+}
+async function customerConfig(customerId, key, fallback) {
+  return (await db.getSetting(customerId, key, fallback)) || fallback;
+}
+const POS_WORDS = "great excellent perfect happy love thank thanks awesome wonderful glad pleased satisfied yes definitely".split(" ");
+const NEG_WORDS = "bad terrible angry upset cancel refund complaint problem broken hate frustrated disappointed never stop".split(" ");
+const KEYWORD_TOPICS = { price:["price","cost","expensive","discount","quote"], cancel:["cancel","cancellation","close account"],
+  complaint:["complaint","angry","manager","supervisor","unacceptable"], buy:["buy","order","sign up","subscribe","purchase"],
+  callback:["call back","callback","call me"], appointment:["appointment","schedule","book"] };
+function analyzeTranscript(text) {
+  const raw = String(text || ""); const lower = " " + raw.toLowerCase() + " ";
+  const words = raw.trim() ? raw.trim().split(/\s+/) : [];
+  // Speaker turns "Agent: ..." / "Customer: ..." drive talk ratio.
+  let agentWords = 0, customerWords = 0, turns = 0;
+  for (const line of raw.split(/\n+/)) {
+    const m = line.match(/^\s*(agent|customer|caller|rep|client)\s*:\s*(.*)$/i);
+    if (!m) continue; turns++;
+    const n = m[2].trim() ? m[2].trim().split(/\s+/).length : 0;
+    if (/agent|rep/i.test(m[1])) agentWords += n; else customerWords += n;
+  }
+  const talkTotal = agentWords + customerWords;
+  const count = (list) => list.reduce((a, w) => a + (lower.split(w).length - 1), 0);
+  const pos = count(POS_WORDS), neg = count(NEG_WORDS);
+  const keywords = {};
+  for (const [topic, terms] of Object.entries(KEYWORD_TOPICS)) { const n = count(terms); if (n) keywords[topic] = n; }
+  const sentimentScore = pos + neg === 0 ? 0 : Math.round((pos - neg) / (pos + neg) * 100) / 100;
+  return { wordCount: words.length, turns, agentWords, customerWords,
+    agentTalkRatio: talkTotal ? Math.round(agentWords / talkTotal * 1000) / 10 : null,
+    customerTalkRatio: talkTotal ? Math.round(customerWords / talkTotal * 1000) / 10 : null,
+    positiveHits: pos, negativeHits: neg, sentimentScore,
+    sentiment: sentimentScore > 0.2 ? "positive" : sentimentScore < -0.2 ? "negative" : "neutral",
+    keywords, questions: (raw.match(/\?/g) || []).length,
+    method: "transcript keyword/sentiment/talk-ratio analysis (no live transcription claim)" };
+}
+function pacingPlan(calls, opts = {}) {
+  const answered = calls.filter(c => (c.durationSeconds || 0) > 0 || /connected|answered|completed/i.test(c.status || "")).length;
+  const abandoned = calls.filter(c => /abandon/i.test(c.outcome || c.status || "")).length;
+  const total = calls.length;
+  const abandonRate = total ? Math.round(abandoned / total * 1000) / 10 : 0;
+  const answerRate = total ? Math.round(answered / total * 1000) / 10 : 0;
+  const agents = Math.max(1, Number(opts.agents) || 1);
+  const maxAbandon = Number(opts.maxAbandonRate) || 3; // % guard (FTC-style 3%)
+  // Lines per agent: scale with answer rate, hard-capped by abandon guard.
+  let lines = answerRate >= 60 ? 1 : answerRate >= 35 ? 2 : answerRate >= 20 ? 3 : 4;
+  let guard = "ok";
+  if (abandonRate > maxAbandon) { lines = 1; guard = "abandon_guard"; }
+  else if (abandonRate > maxAbandon * 0.66) { lines = Math.max(1, lines - 1); guard = "abandon_caution"; }
+  return { totalCalls: total, answered, abandoned, answerRate, abandonRate,
+    maxAbandonRate: maxAbandon, agents, linesPerAgent: lines,
+    recommendedConcurrentCalls: agents * lines, guard,
+    predictiveAllowed: guard !== "abandon_guard",
+    note: guard === "abandon_guard"
+      ? "Abandon rate over " + maxAbandon + "% — predictive pacing paused to 1 line/agent until it recovers."
+      : "Pacing from your real answer/abandon rates, capped by the abandon-rate guard." };
+}
+function forecastWem(calls, opts = {}) {
+  const aht = Number(opts.ahtSeconds) || (calls.length
+    ? Math.max(60, Math.round(calls.reduce((a, c) => a + (c.durationSeconds || 0), 0) / Math.max(1, calls.filter(c => c.durationSeconds > 0).length))) : 300);
+  const occupancy = Math.min(0.95, Math.max(0.5, Number(opts.occupancy) || 0.85));
+  const byHour = {};
+  for (const c of calls) { const h = new Date(c.createdAt).getUTCHours(); byHour[h] = (byHour[h] || 0) + 1; }
+  const days = Math.max(1, Number(opts.historyDays) || 7);
+  const hours = Object.entries(byHour).map(([hour, n]) => {
+    const perHour = n / days;
+    const agentsNeeded = Math.max(1, Math.ceil(perHour * aht / 3600 / occupancy));
+    return { hourUtc: Number(hour), callsInHistory: n, forecastCallsPerHour: Math.round(perHour * 10) / 10, agentsNeeded };
+  }).sort((a, b) => a.hourUtc - b.hourUtc);
+  return { ahtSeconds: aht, occupancy, historyDays: days, totalCalls: calls.length, hours,
+    peakAgentsNeeded: hours.reduce((a, h) => Math.max(a, h.agentsNeeded), 0),
+    method: "hourly call-volume forecast from your call log; agents = calls/hr x AHT / 3600 / occupancy" };
+}
+async function crmOutbound(customerId, event, payload) {
+  const cfg = await customerConfig(customerId, "crm_config", {});
+  if (!cfg.webhookUrl) return { sent: false, reason: "no_webhook_configured" };
+  try {
+    const res = await fetch(cfg.webhookUrl, { method: "POST",
+      headers: { "Content-Type": "application/json", ...(cfg.token ? { Authorization: "Bearer " + cfg.token } : {}) },
+      body: JSON.stringify({ source: "VoxTheBoxTheCallingPilot", event, at: new Date().toISOString(), ...payload }) });
+    return { sent: res.ok, status: res.status };
+  } catch (e) { return { sent: false, reason: e.message }; }
+}
+async function runWorkflows(customerId, trigger, ctx) {
+  const rules = (await db.listRecords(customerId, "workflow")).filter(r => r.status === "active" && r.data.trigger === trigger);
+  const ran = [];
+  for (const rule of rules) {
+    const cond = rule.data.condition || {};
+    if (cond.disposition && cond.disposition !== ctx.disposition) continue;
+    if (cond.channel && cond.channel !== ctx.channel) continue;
+    if (cond.contains && !String(ctx.body || "").toLowerCase().includes(String(cond.contains).toLowerCase())) continue;
+    const action = rule.data.action || {}; let result = "no_action";
+    try {
+      if (action.type === "callback" && ctx.phone) {
+        await db.addCallback(customerId, { phone: ctx.phone, name: ctx.name, reason: "workflow: " + (rule.data.name || rule.id),
+          dueAt: new Date(Date.now() + (Number(action.delayMinutes) || 60) * 60000).toISOString(), callId: ctx.callId });
+        result = "callback_created";
+      } else if (action.type === "dnc" && ctx.phone) {
+        await db.addDnc(customerId, { phone: ctx.phone, reason: "workflow: " + (rule.data.name || rule.id) }); result = "dnc_added";
+      } else if (action.type === "inbox_draft") {
+        await db.addMessage(customerId, { channel: action.channel || "sms", direction: "outbound", to: ctx.phone,
+          body: String(action.template || "").replace(/\{name\}/g, ctx.name || ""), status: "draft" }); result = "draft_created";
+      } else if (action.type === "webhook" && action.url) {
+        const r = await fetch(action.url, { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ source: "VoxTheBoxTheCallingPilot", trigger, ...ctx }) });
+        result = "webhook_" + r.status;
+      }
+    } catch (e) { result = "error: " + e.message; }
+    await db.addRecord(customerId, "workflow_run", { ruleId: rule.id, trigger, result }, { refId: rule.id, status: "done" });
+    ran.push({ ruleId: rule.id, name: rule.data.name || null, result });
+  }
+  return ran;
+}
+
+// Omnichannel inbox: SMS / chat / email, one queue, real DB.
+app.get("/api/inbox", requireCustomer, async (req, res) => {
+  const messages = await db.listMessages(req.user.id, req.query.channel || null);
+  const smsCfg = await customerConfig(req.user.id, "sms_config", {});
+  res.json({ messages, sms: { enabled: Boolean(smsCfg.enabled),
+    messagingProfileConfigured: Boolean(carrier.messagingConfig().profileId),
+    webhookUrl: (PUBLIC_BASE_URL || "") + "/webhooks/telnyx/messages/" + req.user.id,
+    note: "SMS sends only when you enable it and a Telnyx messaging profile/number is set (buyer spend). Chat is live in Vox now; email sends when an email provider key is set." } });
+});
+app.post("/api/inbox/send", requireCustomer, async (req, res) => {
+  const b = req.body || {}; const channel = ["sms", "chat", "email"].includes(b.channel) ? b.channel : "chat";
+  if (!b.to || !b.body) return res.status(400).json({ error: "Recipient (to) and message body are required." });
+  if (channel === "sms" && await db.isDnc(req.user.id, b.to))
+    return res.status(403).json({ error: "Number is on your Do Not Call list — text blocked.", code: "dnc_blocked" });
+  let status = "sent", carrierId = null, note = null;
+  if (channel === "sms") {
+    const smsCfg = await customerConfig(req.user.id, "sms_config", {});
+    if (!smsCfg.enabled || !carrier.messagingConfig().profileId) {
+      status = "queued_config_needed";
+      note = "Saved to inbox. Enable SMS + set Telnyx messaging profile/number to actually send (buyer spend, nothing charged now).";
+    } else {
+      try { const r = await carrier.sendSms({ to: b.to, text: b.body }); carrierId = r.carrierId; status = r.status || "sent"; }
+      catch (e) { status = "failed"; note = e.message; }
+    }
+  } else if (channel === "email") {
+    if (!RESEND_API_KEY) { status = "queued_config_needed"; note = "Saved to inbox. Email provider key not set yet — nothing sent."; }
+    else {
+      try {
+        const r = await fetch("https://api.resend.com/emails", { method: "POST",
+          headers: { Authorization: "Bearer " + RESEND_API_KEY, "Content-Type": "application/json" },
+          body: JSON.stringify({ from: RESEND_FROM, to: [b.to], subject: b.subject || "Message from " + req.user.businessName, text: b.body }) });
+        status = r.ok ? "sent" : "failed"; if (!r.ok) note = "Email provider returned " + r.status;
+      } catch (e) { status = "failed"; note = e.message; }
+    }
+  }
+  const msg = await db.addMessage(req.user.id, { channel, direction: "outbound", from: req.user.businessName,
+    to: b.to, subject: b.subject, body: b.body, status, carrierId, leadId: b.leadId });
+  res.status(201).json({ message: msg, note });
+});
+app.post("/api/inbox/:id/status", requireCustomer, async (req, res) => {
+  const msg = await db.updateMessage(req.user.id, req.params.id,
+    { status: (req.body || {}).status, assignedAgentId: (req.body || {}).assignedAgentId });
+  if (!msg) return res.status(404).json({ error: "Message not found." });
+  res.json(msg);
+});
+app.put("/api/inbox/sms-config", requireCustomer, async (req, res) => {
+  const cfg = { enabled: Boolean((req.body || {}).enabled), smsNumber: (req.body || {}).smsNumber || null };
+  await db.setSetting(req.user.id, "sms_config", cfg);
+  res.json({ sms: cfg, messagingProfileConfigured: Boolean(carrier.messagingConfig().profileId) });
+});
+// Public website chat into a customer's inbox (their site embeds this).
+app.post("/api/chat/:customerId", async (req, res) => {
+  const user = await db.getUserById(req.params.customerId);
+  if (!user) return res.status(404).json({ error: "Business not found." });
+  const b = req.body || {}; if (!b.body) return res.status(400).json({ error: "Message is required." });
+  const msg = await db.addMessage(user.id, { channel: "chat", direction: "inbound",
+    from: b.name || b.email || "Website visitor", to: user.businessName, body: String(b.body).slice(0, 2000), status: "new" });
+  await runWorkflows(user.id, "message_received", { channel: "chat", body: b.body, name: b.name, phone: b.phone });
+  res.status(201).json({ ok: true, messageId: msg.id, note: "Message delivered to the business inbox in Vox." });
+});
+
+// CRM adapters + screen-pop. Config fields for Salesforce/HubSpot/Zoho/
+// webhook; screen-pop is real from Vox leads/calls/messages. No fake
+// sync: vendor sync turns on only with the customer's own API/OAuth.
+app.get("/api/crm/config", requireCustomer, async (req, res) => {
+  const cfg = await customerConfig(req.user.id, "crm_config", {});
+  res.json({ crm: maskConfig(cfg), providers: ["salesforce", "hubspot", "zoho", "webhook", "none"],
+    inboundWebhookUrl: (PUBLIC_BASE_URL || "") + "/api/crm/webhook/" + req.user.id,
+    note: "Screen-pop works now from your Vox leads. Salesforce/HubSpot/Zoho sync is config-ready and activates with your own API/OAuth credentials — Vox never fakes a sync." });
+});
+app.put("/api/crm/config", requireCustomer, async (req, res) => {
+  const b = req.body || {}; const prev = await customerConfig(req.user.id, "crm_config", {});
+  const cfg = { provider: ["salesforce", "hubspot", "zoho", "webhook", "none"].includes(b.provider) ? b.provider : "webhook",
+    instanceUrl: b.instanceUrl || null, webhookUrl: b.webhookUrl || null,
+    apiKey: b.apiKey || prev.apiKey || null, token: b.token || prev.token || null };
+  await db.setSetting(req.user.id, "crm_config", cfg);
+  res.json({ crm: maskConfig(cfg) });
+});
+app.get("/api/crm/screen-pop", requireCustomer, async (req, res) => {
+  const phone = db.normalizePhone(req.query.phone || ""), email = String(req.query.email || "").toLowerCase();
+  const leads = await db.listLeads(req.user.id);
+  const lead = leads.find(l => (phone && db.normalizePhone(l.phone) === phone) || (email && String(l.email || "").toLowerCase() === email)) || null;
+  const calls = (await db.listCalls(req.user.id)).filter(c => phone && [c.from, c.to].some(n => db.normalizePhone(n) === phone)).slice(0, 10);
+  const messages = (await db.listMessages(req.user.id)).filter(m =>
+    (phone && [m.from, m.to].some(n => db.normalizePhone(n) === phone)) || (email && [m.from, m.to].some(n => String(n || "").toLowerCase() === email))).slice(0, 10);
+  res.json({ found: Boolean(lead), lead, recentCalls: calls, recentMessages: messages,
+    pop: lead ? { title: lead.name, phone: lead.phone, email: lead.email, source: lead.source, status: lead.status }
+      : { title: "Unknown caller", phone: req.query.phone || null } });
+});
+app.post("/api/crm/webhook/:customerId", async (req, res) => {
+  const user = await db.getUserById(req.params.customerId);
+  if (!user) return res.status(404).json({ error: "Business not found." });
+  const cfg = await customerConfig(user.id, "crm_config", {});
+  if (cfg.token && req.headers["x-vox-token"] !== cfg.token)
+    return res.status(401).json({ error: "Invalid CRM webhook token." });
+  const b = req.body || {};
+  let lead = null;
+  if (b.name) lead = await db.addLead(user.id, { name: String(b.name), phone: b.phone, email: b.email, source: "crm:" + (cfg.provider || "webhook") });
+  res.status(201).json({ ok: true, lead });
+});
+
+// WEM: forecasting + scheduling + adherence basics.
+app.get("/api/wem/forecast", requireCustomer, async (req, res) => {
+  res.json({ forecast: forecastWem(await db.listCalls(req.user.id),
+    { ahtSeconds: req.query.ahtSeconds, occupancy: req.query.occupancy, historyDays: req.query.historyDays }) });
+});
+app.get("/api/wem/schedules", requireCustomer, async (req, res) => {
+  res.json({ schedules: await db.listRecords(req.user.id, "schedule"),
+    adherence: await db.listRecords(req.user.id, "adherence") });
+});
+app.post("/api/wem/schedules", requireCustomer, async (req, res) => {
+  const b = req.body || {}; if (!b.agentId || !b.day || !b.start || !b.end)
+    return res.status(400).json({ error: "Schedule needs agentId, day, start, and end." });
+  res.status(201).json(await db.addRecord(req.user.id, "schedule",
+    { agentId: b.agentId, agentName: b.agentName || null, day: b.day, start: b.start, end: b.end }));
+});
+app.post("/api/wem/adherence", requireCustomer, async (req, res) => {
+  const b = req.body || {}; if (!b.agentId || !b.state) return res.status(400).json({ error: "Adherence needs agentId and state." });
+  const now = new Date(); const day = now.toISOString().slice(0, 10);
+  const hhmm = now.toISOString().slice(11, 16);
+  const sched = (await db.listRecords(req.user.id, "schedule"))
+    .find(s => s.data.agentId === b.agentId && s.data.day === day);
+  const inShift = sched ? (hhmm >= sched.data.start && hhmm <= sched.data.end) : null;
+  const adherent = inShift === null ? null : (inShift ? !/break|lunch|offline/i.test(b.state) || b.scheduledBreak === true : /offline|end/i.test(b.state));
+  res.status(201).json(await db.addRecord(req.user.id, "adherence",
+    { agentId: b.agentId, state: b.state, at: now.toISOString(), scheduled: sched ? sched.data : null, inShift, adherent }));
+});
+
+// QM scorecards + coaching.
+app.get("/api/qm/scorecards", requireCustomer, async (req, res) => {
+  const cards = await db.listRecords(req.user.id, "qm_scorecard");
+  const avg = cards.length ? Math.round(cards.reduce((a, c) => a + (c.data.total || 0), 0) / cards.length * 10) / 10 : null;
+  res.json({ scorecards: cards, averageScore: avg });
+});
+app.post("/api/qm/scorecards", requireCustomer, async (req, res) => {
+  const b = req.body || {};
+  const criteria = ["greeting", "empathy", "accuracy", "compliance", "closing"];
+  const scores = {}; let total = 0;
+  for (const c of criteria) { scores[c] = Math.max(0, Math.min(20, Number((b.scores || {})[c]) || 0)); total += scores[c]; }
+  const analysis = b.transcript ? analyzeTranscript(b.transcript) : null;
+  const coaching = b.coaching || (analysis
+    ? (analysis.sentiment === "negative" ? "Coach empathy/de-escalation; negative sentiment detected."
+      : analysis.agentTalkRatio !== null && analysis.agentTalkRatio > 70 ? "Coach talk ratio: agent talked " + analysis.agentTalkRatio + "% — ask more, listen more."
+      : "Solid call. Keep greeting, empathy, and clear next step.")
+    : "");
+  res.status(201).json(await db.addRecord(req.user.id, "qm_scorecard",
+    { callId: b.callId || null, agentId: b.agentId || null, agentName: b.agentName || null,
+      scores, total, maxTotal: 100, coaching, analysis }, { refId: b.callId || null }));
+});
+
+// Speech analytics from transcripts (stored, searchable by keyword).
+app.post("/api/analytics/transcript", requireCustomer, async (req, res) => {
+  const b = req.body || {}; if (!b.transcript) return res.status(400).json({ error: "Transcript text is required." });
+  const analysis = analyzeTranscript(b.transcript);
+  const rec = await db.addRecord(req.user.id, "transcript",
+    { callId: b.callId || null, transcript: String(b.transcript).slice(0, 20000), analysis }, { refId: b.callId || null });
+  res.status(201).json({ id: rec.id, analysis });
+});
+app.get("/api/analytics/transcripts", requireCustomer, async (req, res) => {
+  let rows = await db.listRecords(req.user.id, "transcript");
+  if (req.query.keyword) rows = rows.filter(r => r.data.analysis && r.data.analysis.keywords[req.query.keyword]);
+  if (req.query.sentiment) rows = rows.filter(r => r.data.analysis && r.data.analysis.sentiment === req.query.sentiment);
+  res.json({ transcripts: rows.map(r => ({ id: r.id, callId: r.data.callId, createdAt: r.createdAt, analysis: r.data.analysis })) });
+});
+
+// AMD + voicemail-drop config; predictive pacing.
+app.get("/api/dialer/amd", requireCustomer, async (req, res) => {
+  res.json({ amd: await customerConfig(req.user.id, "amd_config", { enabled: false, mode: "detect_beep" }),
+    note: "Telnyx answering-machine detection + voicemail drop. Code-ready; carrier detection charges apply only on real calls at buyer setup." });
+});
+app.put("/api/dialer/amd", requireCustomer, async (req, res) => {
+  const b = req.body || {};
+  const cfg = { enabled: Boolean(b.enabled), mode: ["detect", "detect_beep", "greeting_end"].includes(b.mode) ? b.mode : "detect_beep",
+    voicemailDropText: b.voicemailDropText || null, voicemailDropAudioUrl: b.voicemailDropAudioUrl || null,
+    dropOnMachine: b.dropOnMachine !== false };
+  await db.setSetting(req.user.id, "amd_config", cfg);
+  res.json({ amd: cfg });
+});
+app.get("/api/dialer/pacing", requireCustomer, async (req, res) => {
+  const agents = (await db.listAgents(req.user.id)).filter(a => a.status === "active").length || Number(req.query.agents) || 1;
+  res.json({ pacing: pacingPlan(await db.listCalls(req.user.id), { agents, maxAbandonRate: req.query.maxAbandonRate }) });
+});
+app.post("/api/dialer/pacing", requireCustomer, async (req, res) => {
+  const b = req.body || {};
+  res.json({ pacing: pacingPlan(await db.listCalls(req.user.id), { agents: b.agents, maxAbandonRate: b.maxAbandonRate }) });
+});
+
+// Workflow automation rules.
+app.get("/api/workflows", requireCustomer, async (req, res) => {
+  res.json({ workflows: await db.listRecords(req.user.id, "workflow"),
+    runs: (await db.listRecords(req.user.id, "workflow_run")).slice(0, 50),
+    triggers: ["disposition", "message_received"], actions: ["callback", "dnc", "inbox_draft", "webhook"] });
+});
+app.post("/api/workflows", requireCustomer, async (req, res) => {
+  const b = req.body || {};
+  if (!["disposition", "message_received"].includes(b.trigger)) return res.status(400).json({ error: "Trigger must be disposition or message_received." });
+  if (!b.action || !["callback", "dnc", "inbox_draft", "webhook"].includes(b.action.type))
+    return res.status(400).json({ error: "Action type must be callback, dnc, inbox_draft, or webhook." });
+  res.status(201).json(await db.addRecord(req.user.id, "workflow",
+    { name: b.name || "Workflow", trigger: b.trigger, condition: b.condition || {}, action: b.action }));
+});
+app.post("/api/workflows/:id/status", requireCustomer, async (req, res) => {
+  const rec = await db.updateRecord(req.user.id, req.params.id,
+    { status: (req.body || {}).active === false ? "paused" : "active" });
+  if (!rec || rec.kind !== "workflow") return res.status(404).json({ error: "Workflow not found." });
+  res.json(rec);
+});
+
+// Post-call surveys.
+app.get("/api/surveys", requireCustomer, async (req, res) => {
+  const surveys = await db.listRecords(req.user.id, "survey");
+  const responses = await db.listRecords(req.user.id, "survey_response");
+  res.json({ surveys: surveys.map(s => ({ ...s, respondUrl: (PUBLIC_BASE_URL || "") + "/api/surveys/" + s.id + "/respond",
+    responses: responses.filter(r => r.refId === s.id) })) });
+});
+app.post("/api/surveys", requireCustomer, async (req, res) => {
+  const b = req.body || {};
+  const questions = Array.isArray(b.questions) && b.questions.length ? b.questions.slice(0, 10)
+    : ["How would you rate this call 1-5?", "Was your issue resolved?"];
+  const rec = await db.addRecord(req.user.id, "survey", { name: b.name || "Post-call survey", questions });
+  res.status(201).json({ ...rec, respondUrl: (PUBLIC_BASE_URL || "") + "/api/surveys/" + rec.id + "/respond" });
+});
+app.post("/api/surveys/:id/respond", async (req, res) => {
+  const survey = await db.getRecordById(req.params.id);
+  if (!survey || survey.kind !== "survey") return res.status(404).json({ error: "Survey not found." });
+  const b = req.body || {};
+  const rec = await db.addRecord(survey.customerId, "survey_response",
+    { answers: b.answers || {}, rating: Number(b.rating) || null, phone: b.phone || null, callId: b.callId || null },
+    { refId: survey.id, status: "done" });
+  res.status(201).json({ ok: true, responseId: rec.id, note: "Thanks — response saved to the business in Vox." });
+});
+
+// Secure payment links (Stripe-hosted card entry; Vox never sees cards).
+app.get("/api/payment-links", requireCustomer, async (req, res) => {
+  res.json({ paymentLinks: await db.listRecords(req.user.id, "payment_link"),
+    note: "Card entry happens on Stripe's hosted page (PCI scope stays with Stripe). Creating a link charges nothing." });
+});
+app.post("/api/payment-links", requireCustomer, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const amountCents = b.amountCents || Math.round(Number(b.amount) * 100);
+    const link = await billing.createSecurePaymentLink(
+      { amountCents, description: b.description, customerId: req.user.id });
+    const rec = await db.addRecord(req.user.id, "payment_link",
+      { ...link, description: b.description || "Vox secure payment", phone: b.phone || null, email: b.email || null },
+      { refId: link.id });
+    res.status(201).json(rec);
+  } catch (e) { res.status(e.statusCode || 400).json({ error: e.message }); }
+});
+
+// SSO config (OIDC/SAML config-ready; activates with customer's IdP).
+app.get("/api/sso/config", requireCustomer, async (req, res) => {
+  const cfg = await customerConfig(req.user.id, "sso_config", {});
+  res.json({ sso: maskConfig(cfg), status: cfg.issuer || cfg.samlMetadataUrl ? "config_ready" : "not_configured",
+    note: "SSO is config-ready: add your Okta/Azure/Google OIDC issuer + client, or SAML metadata. It activates with your identity provider; password login keeps working until then." });
+});
+app.put("/api/sso/config", requireCustomer, async (req, res) => {
+  const b = req.body || {}; const prev = await customerConfig(req.user.id, "sso_config", {});
+  const cfg = { protocol: b.protocol === "saml" ? "saml" : "oidc", issuer: b.issuer || null,
+    clientId: b.clientId || null, clientSecret: b.clientSecret || prev.clientSecret || null,
+    samlMetadataUrl: b.samlMetadataUrl || null, allowedDomain: b.allowedDomain || null };
+  await db.setSetting(req.user.id, "sso_config", cfg);
+  res.json({ sso: maskConfig(cfg), status: cfg.issuer || cfg.samlMetadataUrl ? "config_ready" : "not_configured" });
+});
+app.get("/api/auth/sso/start", async (req, res) => {
+  const customerId = req.query.customerId;
+  if (!customerId) return res.status(400).json({ error: "customerId is required for SSO start." });
+  const cfg = await customerConfig(customerId, "sso_config", {});
+  if (cfg.protocol === "oidc" && cfg.issuer && cfg.clientId) {
+    const url = cfg.issuer.replace(/\/$/, "") + "/authorize?response_type=code&scope=openid%20email%20profile"
+      + "&client_id=" + encodeURIComponent(cfg.clientId)
+      + "&redirect_uri=" + encodeURIComponent((PUBLIC_BASE_URL || "") + "/api/auth/sso/callback")
+      + "&state=" + encodeURIComponent(customerId);
+    return res.redirect(url);
+  }
+  return res.status(501).json({ error: "SSO is config-ready but no identity provider is configured yet for this business. Use email/password login.",
+    code: "sso_not_configured" });
+});
+
+// Compliance readiness — honest, NOT certified.
+app.get("/api/compliance", requireCustomer, async (req, res) => {
+  res.json({ certified: false,
+    statement: "Vox is NOT HIPAA, SOC 2, or PCI certified today. Readiness below is what is built vs what needs audit/buyer setup. Nobody should claim certification until an auditor signs it.",
+    built: ["Recordings supervisor-only, owner has no recording access", "DNC scrub + 8am-9pm calling-window guard",
+      "Abandon-rate pacing guard", "Stripe-hosted card entry (cards never touch Vox)",
+      "Passwords scrypt-hashed, secrets env-only", "Kill switch with 7-day grace", "Call/message audit log per customer"],
+    configReady: ["SSO (OIDC/SAML) with customer IdP", "CRM webhook with token", "AMD + voicemail drop on Telnyx"],
+    needsAuditOrBuyerSetup: ["HIPAA BAA + audit", "SOC 2 Type I/II audit", "PCI SAQ attestation for the business",
+      "Geo-redundancy / 99.999% uptime (single host today)", "Global number provisioning + local regulatory docs"] });
+});
+
+// Global numbers catalog (request = record only, no purchase/spend).
+const GLOBAL_NUMBERS = [
+  { country: "United States", code: "+1", types: ["local", "toll-free"], status: "available_at_buyer_setup" },
+  { country: "Canada", code: "+1", types: ["local", "toll-free"], status: "available_at_buyer_setup" },
+  { country: "United Kingdom", code: "+44", types: ["local", "toll-free"], status: "regulatory_docs_may_apply" },
+  { country: "Australia", code: "+61", types: ["local", "toll-free"], status: "regulatory_docs_may_apply" },
+  { country: "Germany", code: "+49", types: ["local"], status: "regulatory_docs_may_apply" },
+  { country: "France", code: "+33", types: ["local"], status: "regulatory_docs_may_apply" },
+  { country: "Spain", code: "+34", types: ["local"], status: "regulatory_docs_may_apply" },
+  { country: "Mexico", code: "+52", types: ["local"], status: "regulatory_docs_may_apply" },
+  { country: "Brazil", code: "+55", types: ["local"], status: "regulatory_docs_may_apply" },
+  { country: "India", code: "+91", types: ["local"], status: "regulatory_docs_may_apply" },
+];
+app.get("/api/global-numbers", requireCustomer, async (req, res) => {
+  res.json({ catalog: GLOBAL_NUMBERS, requests: await db.listRecords(req.user.id, "number_request"),
+    note: "Catalog + request list. Numbers are bought/provisioned at buyer setup with regulatory docs where required — no purchase happens from this page." });
+});
+app.post("/api/global-numbers/request", requireCustomer, async (req, res) => {
+  const b = req.body || {}; if (!b.country) return res.status(400).json({ error: "Country is required." });
+  res.status(201).json(await db.addRecord(req.user.id, "number_request",
+    { country: b.country, type: b.type || "local", quantity: Number(b.quantity) || 1 },
+    { status: "requested_no_purchase" }));
+});
+
+// Interactions: calls + messages + surveys in one timeline.
+app.get("/api/interactions", requireCustomer, async (req, res) => {
+  const calls = (await db.listCalls(req.user.id)).map(c => ({ kind: "call", at: c.createdAt, ...c }));
+  const messages = (await db.listMessages(req.user.id)).map(m => ({ kind: m.channel, at: m.createdAt, ...m }));
+  const surveys = (await db.listRecords(req.user.id, "survey_response"))
+    .map(r => ({ kind: "survey", at: r.createdAt, id: r.id, ...r.data }));
+  const all = [...calls, ...messages, ...surveys].sort((a, b) => String(b.at).localeCompare(String(a.at)));
+  res.json({ interactions: all.slice(0, 200) });
+});
+
+
 // --- owner console --------------------------------------------------------
 function requireOwner(req, res, next) {
   if (!ownerEnabled) return res.status(503).json({ error: "Owner access is not enabled on this server (OWNER_EMAIL / OWNER_PASSWORD are not set)." });
@@ -1024,7 +1524,7 @@ async function main() {
 
 if (require.main === module) main();
 
-module.exports = { app, hashPassword, verifyPassword };
+module.exports = { app, hashPassword, verifyPassword, analyzeTranscript, pacingPlan, forecastWem };
 
 app.post("/api/owner/kill-switch", requireOwner, async (req, res) => {
   const { email, on } = req.body || {};
