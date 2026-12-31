@@ -56,7 +56,31 @@ function showPage(name) {
   document.querySelectorAll("#nav button").forEach((b) => b.classList.toggle("active", b.dataset.page === name));
   window.scrollTo(0, 0);
 }
-document.querySelectorAll("#nav button").forEach((b) => b.addEventListener("click", () => showPage(b.dataset.page)));
+document.querySelectorAll("#nav button").forEach((b) => b.addEventListener("click", () => { showPage(b.dataset.page); history.replaceState(null,"","/app#"+b.dataset.page); }));
+// Five9-style load split (Ron Dec 31): sales / , login+station /login, app tabs /app, owner secret /owner only.
+const VOX_MODE = location.pathname==="/owner" ? "owner" : location.pathname==="/app" ? "app" : location.pathname==="/login" ? "login" : "sales";
+const APP_PAGES=["dashboard","dialer","leads","billing","calls","agents","supervisor","inbox","ivr","crm","workforce","analytics","interactions","recordings","campaigns","genai","genius","voice"];
+function applyVoxMode(){
+  document.body.dataset.voxMode=VOX_MODE;
+  document.querySelectorAll("[data-sales-nav]").forEach(a=>a.style.display=VOX_MODE==="sales"||VOX_MODE==="login"?"":"none");
+  document.querySelectorAll("#nav button").forEach(b=>{ b.style.display=(VOX_MODE==="app"&&APP_PAGES.includes(b.dataset.page))?"":"none"; });
+  if(VOX_MODE==="sales"){ hideVoxVideoShow(); showPage("website"); }
+  else if(VOX_MODE==="login"){ hideVoxVideo(); showPage("website"); const h=document.querySelector("#page-website h1"); if(h)h.textContent="Log in to Vox"; }
+  else if(VOX_MODE==="owner"){ hideVoxVideo(); showPage("owner"); }
+  else { hideVoxVideo(); const tab=(location.hash||"#dashboard").slice(1); showPage(APP_PAGES.includes(tab)?tab:"dashboard"); }
+}
+function hideVoxVideoShow(){ const c=document.getElementById("vox-video-card"); if(c)c.style.display="flex"; }
+async function stationCheck(){
+  const msg=document.getElementById("station-msg");
+  try{ unlockVoxAudio(); [523,659,784].forEach((f,i)=>voxTone(f,i*0.22,0.2,"sine",0.16)); }catch(e){}
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({audio:true});
+    stream.getTracks().forEach(t=>t.stop());
+    msg.textContent="Station check passed — mic + speaker OK, 3-tone beep played. Pick Ready, then View My Dashboard.";
+  }catch(e){ msg.textContent="Speaker beep played. Mic blocked/not found — allow microphone in browser, headset recommended. You can still enter dashboard."; }
+}
+function enterApp(){ const st=document.getElementById("station-state"); try{localStorage.setItem("vox_agent_state",st?st.value:"Not Ready");}catch(e){} location.href="/app#dashboard"; }
+document.addEventListener("DOMContentLoaded",applyVoxMode);
 
 async function api(path, opts) {
   const res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...(opts || {}) });
@@ -179,7 +203,7 @@ async function signup() {
       businessName: document.getElementById("su-business").value,
       email: document.getElementById("su-email").value,
       password: document.getElementById("su-password").value, referralCode: referralCodeValue("su-referral") }) });
-    saveRememberedEmail("su"); document.getElementById("auth-msg").textContent = "Welcome, " + res.businessName + ". You are logged in."; hideVoxVideo();
+    saveRememberedEmail("su"); document.getElementById("auth-msg").textContent = "Welcome, " + res.businessName + ". You are logged in."; hideVoxVideo(); showPage("station");
   } catch (e) { document.getElementById("auth-msg").textContent = e.message; }
 }
 async function login() {
@@ -187,12 +211,12 @@ async function login() {
     const res = await api("/api/auth/login", { method: "POST", body: JSON.stringify({
       email: document.getElementById("su-email").value,
       password: document.getElementById("su-password").value, referralCode: referralCodeValue("su-referral") }) });
-    saveRememberedEmail("su"); document.getElementById("auth-msg").textContent = "Welcome back, " + res.businessName + "."; hideVoxVideo();
+    saveRememberedEmail("su"); document.getElementById("auth-msg").textContent = "Welcome back, " + res.businessName + "."; hideVoxVideo(); showPage("station");
   } catch (e) { document.getElementById("auth-msg").textContent = e.message; }
 }
 async function logout() {
   await api("/api/auth/logout", { method: "POST" });
-  document.getElementById("auth-msg").textContent = "Logged out.";
+  document.getElementById("auth-msg").textContent = "Logged out."; location.href="/";
 }
 
 // --- Contact / demo form ------------------------------------------------------

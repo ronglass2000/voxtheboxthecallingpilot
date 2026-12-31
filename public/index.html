@@ -18,7 +18,7 @@
 </header>
 
 <nav id="nav">
-  <button data-page="website" class="active">Website</button>
+  <a href="/" data-sales-nav>Home</a> <a href="/#pricing" data-sales-nav>Pricing</a> <a href="/referral.html" data-sales-nav>Referral</a> <a href="/login" data-sales-nav>Log in</a> <a href="/login#signup" data-sales-nav>Sign up</a>
   <button data-page="dashboard">Dashboard</button>
   <button data-page="dialer">Live Dialer</button>
   <button data-page="leads">My Leads</button>
@@ -39,7 +39,6 @@
   <button data-page="genai">GenAI Studio</button>
   <button data-page="genius">Genius Routing</button>
   <button data-page="voice">Vox AI Voice</button>
-  <button data-page="owner">Owner Console</button>
 </nav>
 
 <main>
@@ -63,14 +62,14 @@
       <h3>WHY BUNDLED CALLING IS BETTER</h3>
       <p>No second account to open, no second bill to watch, no number to buy yourself. You subscribe, your team logs in, and calling is part of the service.</p>
     </div>
-    <div class="card">
+    <div class="card" id="pricing">
       <h2>Pricing</h2>
       <p class="price"><span>$129</span>/month base + <span>$112</span>/agent/month</p>
       <p>Example: 5 agents = <strong>$689/mo</strong>.</p>
       <p>Yearly: <strong>$1,290</strong>/year base (two months free) + <strong>$1,025</strong>/agent/year. Example: 5 agents = <strong>$6,415</strong>/year.</p>
       <p class="muted">Proration: $129/mo + $112/agent/mo, and $112 ÷ days in month × days active (halfway = $56, three-quarters = $84, then $0).</p>
       <p><strong>Try it first: $49 + half-price agents ($56/agent) for a 3-day test run</strong>, then $129/month base + $112/agent/month unless you cancel.</p>
-      <button class="cta" onclick="showPage('billing')">See Seats &amp; Billing</button>
+      <a class="cta" href="/login">Start 3-day test run</a>
       <p>Know a team that needs Vox? <a href="/referral.html">Referral Program: earn 10% of their first 3 subscription months</a>.</p>
     </div>
     <div class="card"><h2>Vox for your team</h2><ul>
@@ -111,6 +110,16 @@
       <button class="cta" onclick="sendContact()">Contact sales</button>
       <p id="contact-msg" class="muted"></p>
     </div>
+  </section>
+
+  <!-- STATION CHECK -->
+  <section class="page" id="page-station">
+    <h2>Station Check</h2>
+    <div class="card"><p>Check headset before calls. You should hear a 3-tone beep.</p>
+    <button class="cta" onclick="stationCheck()">Test mic + speaker (3-tone beep)</button>
+    <p id="station-msg" class="muted">Not checked yet.</p>
+    <label>Agent state <select id="station-state"><option>Not Ready</option><option>Ready Call</option><option>Ready Call &amp; VM</option></select></label>
+    <button class="cta" onclick="enterApp()">View My Dashboard</button></div>
   </section>
 
   <!-- DASHBOARD -->
@@ -442,6 +451,6 @@
   <span class="wordmark"><span class="r">Vox</span><span class="g">The</span><span class="r">Box</span><span class="g">Calling</span><span class="r">Pilot</span></span> — Smarter conversations. Greater results.<br>
   HIPAA / SOC 2 / PCI are readiness items, not certifications. <a href="/compliance.html">Compliance readiness</a><br><a href="/referral.html">Referral Program Terms</a>
 </footer>
-<script src="/app.js?v=9"></script>
+<script src="/app.js?v=10"></script>
 </body>
 </html>
