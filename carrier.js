@@ -131,6 +131,14 @@ function parseCallEvent(payload) {
     customerId: state.customerId || null,
     callId: state.callId || p.call_control_id || null,
     ended: /hangup|ended|completed/i.test(data.event_type || ""),
+    answered: /answered/i.test(data.event_type || ""),
+    recording: (() => {
+      const urls = p.recording_urls || p.public_recording_urls || {};
+      const url = p.recording_url || urls.mp3 || urls.wav || (Array.isArray(urls) ? urls[0] : null) || null;
+      if (!url && !p.recording_id) return null;
+      return { recordingId: p.recording_id || null, url, format: p.format || (urls.mp3 ? "mp3" : urls.wav ? "wav" : null),
+        channels: p.channels || null, durationSeconds: p.duration_millis ? Math.round(Number(p.duration_millis)/1000) : durationSeconds };
+    })(),
   };
 }
 
@@ -139,10 +147,23 @@ async function answerInbound(callControlId, fetchImpl) {
   const doFetch = fetchImpl || fetch;
   const headers = { Authorization: "Bearer " + cfg.apiKey, "Content-Type": "application/json" };
   await doFetch("https://api.telnyx.com/v2/calls/" + callControlId + "/actions/answer", { method:"POST", headers, body:"{}" });
-  await doFetch("https://api.telnyx.com/v2/calls/" + callControlId + "/actions/speak", { method:"POST", headers, body: JSON.stringify({ payload:"Thank you for calling. An agent will be with you shortly.", voice:"female", language:"en-US" }) });
-  return { ok:true };
+  // Auto-answer (Ron Dec 31): incoming pops up already connected, no
+  // Answer tap, agent only dispositions. No greeting leg in between.
+  return { ok:true, autoAnswered:true };
 }
-module.exports = { answerInbound,
+async function startRecording(callControlId, fetchImpl, env) {
+  if (!callControlId) return { ok:false };
+  try { await telnyxRequest("/calls/" + encodeURIComponent(callControlId) + "/actions/record_start",
+    { method:"POST", body:{ format:"mp3", channels:"dual" } }, fetchImpl || fetch, env || process.env); return { ok:true }; }
+  catch (e) { return { ok:false, error:e.message }; }
+}
+async function stopRecording(callControlId, fetchImpl, env) {
+  if (!callControlId) return { ok:false };
+  try { await telnyxRequest("/calls/" + encodeURIComponent(callControlId) + "/actions/record_stop",
+    { method:"POST", body:{} }, fetchImpl || fetch, env || process.env); return { ok:true }; }
+  catch (e) { return { ok:false, error:e.message }; }
+}
+module.exports = { answerInbound, startRecording, stopRecording,
   carrierConfig, carrierConfigured, carrierStatus,
   createOutboundCall, getCallStatus, verifyTelnyxWebhook, parseCallEvent,
 };

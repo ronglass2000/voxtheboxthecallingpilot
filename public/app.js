@@ -272,29 +272,26 @@ async function placeCall() {
   const msg = document.getElementById("dialer-msg");
   try {
     const res = await api("/api/calls/outbound", { method: "POST", body: JSON.stringify({ to: document.getElementById("dial-number").value, name: document.getElementById("dial-name").value }) });
-    window.lastDialed=document.getElementById("dial-number").value; window.lastDialedName=document.getElementById("dial-name").value; msg.textContent = "Call placed — status: " + (res.status || "initiated") + ".";
+    window.lastDialed=document.getElementById("dial-number").value; window.lastDialedName=document.getElementById("dial-name").value; msg.textContent = "Call placed — auto-answer, no Answer tap. Disposition when done.";
+    showConnectedCall({ id: res.callId, name: window.lastDialedName, to: window.lastDialed, direction: "outbound", status: res.status });
   } catch (e) { msg.textContent = e.message; }
 }
 function playGreeting() { const u = new SpeechSynthesisUtterance("Hello! Thanks for calling. How can I help you today?"); speechSynthesis.speak(u); }
 let timerId = null, seconds = 0;
-async function showCallPopup() {
-  try {
-    const res = await api("/api/calls/incoming-demo", { method: "POST" });
-    document.getElementById("popup-caller").textContent = res.caller.name + " — " + res.caller.reason;
-    document.getElementById("popup-notes").textContent = res.caller.notes;
-  } catch { /* demo popup still shows */ }
-  document.getElementById("call-popup").style.display = "block";
+let currentCallId = null, shownLiveCallId = null;
+function startCallTimer(){ seconds=0; clearInterval(timerId); timerId=setInterval(()=>{ seconds++; const m=String(Math.floor(seconds/60)).padStart(2,"0"); const sec=String(seconds%60).padStart(2,"0"); document.getElementById("popup-timer").textContent=m+":"+sec; },1000); }
+// Auto-answer: call pops up already connected. No Answer tap — only disposition.
+function showConnectedCall(call){
+  if(!call) return; currentCallId = call.id || currentCallId; shownLiveCallId = call.id || shownLiveCallId;
+  document.getElementById("popup-caller").textContent = (call.name || call.caller || call.from || call.to || "Caller") + (call.direction ? " — " + call.direction : "");
+  document.getElementById("popup-notes").textContent = call.notes || "Auto-answered and recording. Talk, then pick a disposition.";
+  document.getElementById("popup-status").textContent = "Connected — auto-answered. No Answer tap needed.";
+  document.getElementById("call-popup").style.display = "block"; startCallTimer();
 }
-function answerCall() {
-  seconds = 0;
-  clearInterval(timerId);
-  timerId = setInterval(() => {
-    seconds++;
-    const m = String(Math.floor(seconds / 60)).padStart(2, "0");
-    const s = String(seconds % 60).padStart(2, "0");
-    document.getElementById("popup-timer").textContent = m + ":" + s;
-  }, 1000);
-}
+async function showCallPopup(){ try{ const res=await api("/api/calls/incoming-demo",{method:"POST"}); showConnectedCall({name:res.caller.name,notes:res.caller.notes,direction:"inbound"}); }catch(e){ showConnectedCall({name:"Caller",direction:"inbound"}); } }
+async function pollLiveCall(){ try{ const r=await api("/api/calls/live"); if(r.live && r.live.id!==shownLiveCallId && /connected|answered/i.test(r.live.status||"")) showConnectedCall(r.live); }catch(e){} }
+setInterval(pollLiveCall, 3000);
+async function recordingControl(action){ try{ if(!currentCallId) return alert("No live call yet."); const r=await api("/api/recordings/control",{method:"POST",body:JSON.stringify({callId:currentCallId,action})}); alert(r.ok?(action==="stop"?"Recording stopped.":"Recording started."):"Recording control not confirmed on live call yet."); }catch(e){ alert(e.message); } }
 function endCall() {
   clearInterval(timerId);
   document.getElementById("popup-timer").textContent = "00:00";
@@ -340,12 +337,12 @@ async function ownerCustomers() {
 
 function hideVoxVideo(){ const c=document.getElementById("vox-video-card"); ["vox-video","vox-dialer-video"].forEach(id=>{const v=document.getElementById(id); if(v){v.pause();v.removeAttribute("src");v.load();}}); if(c)c.style.display="none"; }
 
-async function loadRecordings(){ try{ const r=await api("/api/calls"); document.getElementById("recordings-list").innerHTML=r.calls.length?r.calls.map(c=>"<p>"+esc(c.direction)+" — "+esc(c.caller||"")+" — "+esc(c.status)+" — "+c.durationSeconds+"s</p>").join(""):"<p class='muted'>No recorded calls yet.</p>"; }catch(e){} }
+async function loadRecordings(){ try{ const r=await api("/api/recordings"); document.getElementById("recordings-list").innerHTML=(r.recordings.length?r.recordings.map(x=>"<div class='card'><p>"+esc(String(x.createdAt||"").slice(0,19).replace("T"," "))+" — "+x.durationSeconds+"s — "+esc(x.format||"mp3")+"</p><audio controls preload='none' src='"+x.playUrl+"'></audio> <a class='secondary' href='"+x.downloadUrl+"'>Download file</a></div>").join(""):"<p class='muted'>No recording files yet. Answered calls record automatically and every file lands here.</p>")+"<p class='muted'>"+esc(r.retention||"")+"</p>"; }catch(e){ document.getElementById("recordings-list").textContent=e.message; } }
 async function runQuality(){ try{ const r=await api("/api/quality",{method:"POST",body:JSON.stringify({transcript:document.getElementById("quality-text").value})}); document.getElementById("quality-msg").textContent=r.reply; }catch(e){} }
 
 async function initiateCallback(){ const to=window.lastDialed||document.getElementById("dial-number").value; if(!to) return alert("No number to call back yet."); try{ const res=await api("/api/calls/outbound",{method:"POST",body:JSON.stringify({to,name:window.lastDialedName||""})}); alert("Callback initiated — "+(res.status||"initiated")); }catch(e){ alert(e.message); } }
 
-async function dispositionNext(){ const d=document.getElementById("disposition").value; endCall(); try{ const r=await api("/api/leads"); const lead=(r.leads||r||[])[0]; if(lead){ document.getElementById("dial-number").value=lead.phone||""; document.getElementById("dial-name").value=lead.name||""; await placeCall(); } else alert("Disposition saved: "+d+". No next lead."); }catch(e){ alert("Disposition: "+d); } }
+async function dispositionNext(){ const d=document.getElementById("disposition").value; try{ if(currentCallId) await api("/api/calls/"+currentCallId+"/disposition",{method:"POST",body:JSON.stringify({disposition:d})}); }catch(e){} currentCallId=null; endCall(); try{ const r=await api("/api/leads"); const lead=(r.leads||r||[])[0]; if(lead){ document.getElementById("dial-number").value=lead.phone||""; document.getElementById("dial-name").value=lead.name||""; await placeCall(); } else alert("Disposition saved: "+d+". No next lead."); }catch(e){ alert("Disposition: "+d); } }
 function supervisorAction(a){ alert("Supervisor "+a+" ready on live call."); }
 async function workforceForecast(){ try{ const r=await api("/api/calls"); const n=r.calls.length; document.getElementById("forecast-msg").textContent="Calls logged: "+n+". Suggested agents next shift: "+Math.max(1,Math.ceil(n/20))+"."; }catch(e){ document.getElementById("forecast-msg").textContent=e.message; } }
 

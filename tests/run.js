@@ -204,6 +204,35 @@ async function t(name, fn) {
     assert.ok(!/localStorage\.setItem\([^)]*password/i.test(js), "password must not be saved to localStorage");
   });
 
+  await t("recordings + auto-answer: parse, record_start/stop, scoped files, no Answer tap", async () => {
+    const env = { TELNYX_API_KEY: "KEY_test", TELNYX_CONNECTION_ID: "conn1", TELNYX_FROM_NUMBER: "+15550002222" };
+    const calls = [];
+    const mock = async (url, opts) => { calls.push(url); return { ok: true, json: async () => ({ data: {} }) }; };
+    assert.strictEqual((await carrier.startRecording("cc9", mock, env)).ok, true);
+    assert.strictEqual((await carrier.stopRecording("cc9", mock, env)).ok, true);
+    assert.ok(calls[0].endsWith("/actions/record_start") && calls[1].endsWith("/actions/record_stop"));
+    const ev = carrier.parseCallEvent({ data: { event_type: "call.recording.saved", payload: {
+      call_control_id: "cc9", direction: "incoming", recording_id: "rec9",
+      recording_urls: { mp3: "https://example.com/rec9.mp3" }, duration_millis: 61000,
+      client_state: Buffer.from(JSON.stringify({ customerId: "cus_rec", callId: "call_rec" })).toString("base64") } } });
+    assert.strictEqual(ev.recording.url, "https://example.com/rec9.mp3");
+    assert.strictEqual(ev.recording.durationSeconds, 61);
+    assert.strictEqual(carrier.parseCallEvent({ data: { event_type: "call.answered", payload: {} } }).answered, true);
+    await db.init();
+    const saved = await db.saveRecording("cus_rec", { callId: "call_rec", carrierCallId: "cc9", recordingId: "rec9", url: ev.recording.url, format: "mp3", durationSeconds: 61 });
+    assert.strictEqual((await db.listRecordings("cus_rec")).length, 1);
+    assert.strictEqual((await db.listRecordings("cus_other")).length, 0);
+    assert.strictEqual((await db.getRecording("cus_other", saved.id)), null);
+    assert.ok((await db.getRecording("cus_rec", saved.id)).url.includes("rec9"));
+    const home = fs.readFileSync("public/index.html", "utf8");
+    const js = fs.readFileSync("public/app.js", "utf8");
+    const srv = fs.readFileSync("server.js", "utf8");
+    assert.ok(!home.includes('onclick="answerCall()"'), "no Answer tap");
+    assert.ok(home.includes("auto-answered") && home.includes("kept while your account is active"));
+    assert.ok(js.includes("showConnectedCall") && js.includes("/api/recordings") && js.includes("Download file"));
+    assert.ok(srv.includes("/api/recordings/:id/download") && !srv.includes("/api/owner/recordings"), "owner has no recording route");
+  });
+
   fs.unlinkSync(process.env.SQLITE_FILE);
   console.log("\n" + passed + " tests passed");
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -223,9 +223,24 @@ app.post("/webhooks/telnyx", express.raw({ type: "application/json" }), async (r
     let payload = {};
     try { payload = JSON.parse(req.body.toString("utf8") || "{}"); } catch { return res.status(400).json({ error: "Invalid JSON." }); }
     const event = carrier.parseCallEvent(payload);
+    // Auto-answer incoming: no Answer tap for the agent, only disposition.
     if (event.direction === "incoming" && /initiated/i.test(event.eventType || "")) await carrier.answerInbound(event.callControlId);
+    // Recording starts when the call is answered (inbound + outbound).
+    if (event.answered && event.callControlId) await carrier.startRecording(event.callControlId);
+    if (event.ended && event.callControlId) await carrier.stopRecording(event.callControlId);
+    // Resolve the owning customer: client_state first, else the logged call.
+    if (!event.customerId && event.callControlId) {
+      const known = await db.findCallByCarrier(event.callControlId);
+      if (known) { event.customerId = known.customerId; if (!event.callId || event.callId === event.callControlId) event.callId = known.id; }
+    }
+    if (event.recording && event.customerId) {
+      await db.saveRecording(event.customerId, { callId: event.callId, carrierCallId: event.callControlId,
+        recordingId: event.recording.recordingId, url: event.recording.url, format: event.recording.format,
+        channels: event.recording.channels, durationSeconds: event.recording.durationSeconds || event.durationSeconds || 0,
+        status: /error/i.test(event.eventType || "") ? "error" : "saved" });
+    }
     let autoBuild = null;
-    if (event.customerId) await db.logCall(event.customerId, { id: event.callId, direction: event.direction === "incoming" ? "inbound" : "outbound", from: event.from, to: event.to, status: event.ended ? "completed" : (event.eventType || "in_progress"), durationSeconds: event.durationSeconds || 0, outcome: event.hangupCause || null });
+    if (event.customerId) await db.logCall(event.customerId, { id: event.callId, direction: event.direction === "incoming" ? "inbound" : "outbound", from: event.from, to: event.to, status: event.ended ? "completed" : (event.answered ? "connected" : (event.eventType || "in_progress")), durationSeconds: event.durationSeconds || 0, outcome: event.hangupCause || null });
     if (event.ended && event.customerId) {
       autoBuild = await leadpages.autoBuildLeadPage(db, {
         customerId: event.customerId, callId: event.callId,
@@ -568,12 +583,54 @@ app.get("/api/calls", requireCustomer, async (req, res) => {
 });
 
 app.post("/api/calls/incoming-demo", requireCustomer, (req, res) => {
-  // Demo incoming-call pop-up payload (sample caller, not a real call).
-  res.json({
-    demo: true,
-    caller: { name: "Sample Caller", phone: "Sample number", reason: "Sample inquiry", notes: "Demo pop-up only — no live call is connected." },
-    actions: ["Answer", "End"],
-  });
+  res.json({ demo: true, autoAnswered: true,
+    caller: { name: "Sample Caller", phone: "Sample number", reason: "Sample inquiry", notes: "Auto-answered — no Answer tap. Talk, then disposition." },
+    actions: ["Disposition", "End"] });
+});
+
+// Live call for the auto-answer pop-up: newest connected/in-progress call.
+app.get("/api/calls/live", requireCustomer, async (req, res) => {
+  const calls = await db.listCalls(req.user.id);
+  const live = calls.find((c) => /connected|answered|in_progress|initiated|call\.initiated/i.test(c.status || "")) || null;
+  res.json({ live, autoAnswer: true });
+});
+
+app.post("/api/calls/:id/disposition", requireCustomer, async (req, res) => {
+  const disposition = String((req.body || {}).disposition || "").slice(0, 80);
+  if (!disposition) return res.status(400).json({ error: "Disposition is required." });
+  const call = await db.updateCallDisposition(req.user.id, req.params.id, disposition);
+  if (!call) return res.status(404).json({ error: "Call not found." });
+  res.json({ ok: true, call, disposition });
+});
+
+// Recordings: supervisor side only, scoped to the logged-in customer.
+// Owner console has NO recording route — owner cannot see/hear them.
+// Retention: kept while the account is active; download anytime.
+app.get("/api/recordings", requireCustomer, async (req, res) => {
+  const recordings = await db.listRecordings(req.user.id);
+  res.json({ recordings: recordings.map(({ url, ...r }) => ({ ...r, playUrl: "/api/recordings/" + r.id + "/play", downloadUrl: "/api/recordings/" + r.id + "/download" })),
+    retention: "Recordings are kept while your account is active. Play or download all of your files anytime." });
+});
+async function streamRecording(req, res, download) {
+  const rec = await db.getRecording(req.user.id, req.params.id);
+  if (!rec || !rec.url) return res.status(404).json({ error: "Recording not found." });
+  try {
+    const upstream = await fetch(rec.url);
+    if (!upstream.ok || !upstream.body) return res.status(502).json({ error: "Recording file is not available yet." });
+    res.setHeader("Content-Type", upstream.headers.get("content-type") || (rec.format === "wav" ? "audio/wav" : "audio/mpeg"));
+    res.setHeader("Content-Disposition", (download ? "attachment" : "inline") + '; filename="vox-recording-' + rec.id + "." + (rec.format || "mp3") + '"');
+    const { Readable } = require("stream");
+    Readable.fromWeb(upstream.body).pipe(res);
+  } catch { return res.status(502).json({ error: "Recording file could not be loaded." }); }
+}
+app.get("/api/recordings/:id/play", requireCustomer, (req, res) => streamRecording(req, res, false));
+app.get("/api/recordings/:id/download", requireCustomer, (req, res) => streamRecording(req, res, true));
+app.post("/api/recordings/control", requireCustomer, async (req, res) => {
+  const { callId, action } = req.body || {};
+  const call = callId ? await db.getCall(req.user.id, callId) : null;
+  if (!call || !call.carrierCallId) return res.status(404).json({ error: "Live call not found." });
+  const result = action === "stop" ? await carrier.stopRecording(call.carrierCallId) : await carrier.startRecording(call.carrierCallId);
+  res.json({ ok: result.ok, action: action === "stop" ? "stop" : "start" });
 });
 
 // Outbound call: real Telnyx call only when carrier env is configured;

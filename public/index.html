@@ -281,7 +281,7 @@
   <!-- RECORDINGS -->
   <section class="page" id="page-recordings">
     <h2>Recordings &amp; Quality</h2>
-    <div class="card"><p>Recorded calls and call log for quality review. Scoring is coaching-only, never a billing input.</p>
+    <div class="card"><p>All of your recording files — play or download every one. Recordings are kept while your account is active; download anytime. Supervisor side only. Scoring is coaching-only, never a billing input.</p>
     <button class="secondary" onclick="loadRecordings()">Refresh recordings / call log</button><div id="recordings-list"></div>
     <label>Call notes / transcript <textarea id="quality-text" rows="4"></textarea></label>
     <button class="cta" onclick="runQuality()">AI quality score</button><p id="quality-msg"></p></div>
@@ -344,15 +344,14 @@
 </main>
 
 <div id="call-popup" onclick="if(event.target===this)this.style.display='none'"><p id="ai-passed" style="display:none;color:#E10600;font-weight:bold">AI PASSED CALL</p>
-  <h3>Incoming call</h3>
+  <h3>Connected call — auto-answered</h3><p class="muted" id="popup-status">Connected. No Answer tap needed — talk, then disposition.</p>
   <p id="popup-caller">Caller</p>
   <p class="muted" id="popup-notes"></p>
   <p class="timer" id="popup-timer">00:00</p>
-  <button class="cta" onclick="answerCall()">Answer</button>
   <button class="secondary" onclick="endCall()">End</button>
   <button class="cta" onclick="initiateCallback()">Initiate Callback</button>
   <div><label>Agent state <select id="agent-state"><option>Ready Call</option><option>Ready VM</option><option>Ready Call & VM</option><option>Ready Text</option><option>Not Ready</option><option>After Call Work</option><option>Completing Call/Ticket</option><option>Consulting Supervisor</option><option>Outbound Calling</option><option>Break</option><option>Lunch/Meal</option><option>Meeting</option><option>Training</option><option>End of Shift</option><option>Other</option></select></label>
-  <button class="secondary" onclick="callControl('Station Check headset')">Station Check</button><button class="secondary" onclick="callControl('Stop Recording')">Stop Recording</button><button class="secondary" onclick="callControl('Record Call')">Record</button><button class="secondary" onclick="callControl('Hold')">Hold</button><button class="secondary" onclick="callControl('Mute')">Mute</button><button class="secondary" onclick="callControl('Transfer')">Transfer</button><button class="secondary" onclick="callControl('Conference')">Conference</button>
+  <button class="secondary" onclick="callControl('Station Check headset')">Station Check</button><button class="secondary" onclick="recordingControl('stop')">Stop Recording</button><button class="secondary" onclick="recordingControl('start')">Record</button><button class="secondary" onclick="callControl('Hold')">Hold</button><button class="secondary" onclick="callControl('Mute')">Mute</button><button class="secondary" onclick="callControl('Transfer')">Transfer</button><button class="secondary" onclick="callControl('Conference')">Conference</button>
   <label>Disposition <select id="disposition"><option>Sale</option><option>Scheduled Callback</option><option>Callback</option><option>No Answer</option><option>Busy</option><option>Answering Machine</option><option>Left Message</option><option>Not Interested</option><option>Wrong Number</option><option>Fax</option><option>Add to DNC List</option><option>Do Not Call</option><option>Agent to Redial</option><option>Disconnected</option><option>Language Barrier</option><option>Already Customer</option><option>Appointment Set</option><option>Transferred</option><option>System</option><option>No Disposition</option></select></label>
   <button class="cta" onclick="dispositionNext()">Disposition + Next Call</button></div>
 </div>
@@ -361,6 +360,6 @@
   <span class="wordmark"><span class="r">Vox</span><span class="g">The</span><span class="r">Box</span><span class="g">Calling</span><span class="r">Pilot</span></span> — Smarter conversations. Greater results.<br>
   HIPAA / SOC 2 / SLA are roadmap items, not claims.<br><a href="/referral.html">Referral Program Terms</a>
 </footer>
-<script src="/app.js?v=6"></script>
+<script src="/app.js?v=7"></script>
 </body>
 </html>

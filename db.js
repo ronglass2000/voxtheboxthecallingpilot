@@ -55,6 +55,11 @@ const TABLES_SQL = {
     from_number TEXT, to_number TEXT, name TEXT, status TEXT NOT NULL DEFAULT 'initiated',
     duration_seconds INTEGER NOT NULL DEFAULT 0, outcome TEXT, notes TEXT,
     carrier_call_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+  recordings: `CREATE TABLE IF NOT EXISTS recordings (
+    id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, call_id TEXT,
+    carrier_call_id TEXT, recording_id TEXT UNIQUE, url TEXT,
+    format TEXT, channels TEXT, duration_seconds INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'saved', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
   contacts: `CREATE TABLE IF NOT EXISTS contacts (
     id TEXT PRIMARY KEY, name TEXT, business TEXT, email TEXT NOT NULL,
     phone TEXT, message TEXT, created_at TEXT NOT NULL)`,
@@ -493,6 +498,38 @@ async function listCalls(customerId){
   const rows=usePostgres?(await pgQuery("SELECT * FROM calls WHERE customer_id=$1 ORDER BY created_at DESC LIMIT 500",[customerId])).rows:sqlRows("SELECT * FROM calls WHERE customer_id=? ORDER BY created_at DESC LIMIT 500",[customerId]);
   return rows.map(r=>({id:r.id,direction:r.direction,from:r.from_number,to:r.to_number,caller:r.name||r.to_number||r.from_number,name:r.name,status:r.status,durationSeconds:r.duration_seconds,outcome:r.outcome,notes:r.notes,createdAt:r.created_at}));
 }
+async function getCall(customerId, id){
+  const row=usePostgres?(await pgQuery("SELECT * FROM calls WHERE customer_id=$1 AND id=$2",[customerId,id])).rows[0]:sqlRow("SELECT * FROM calls WHERE customer_id=? AND id=?",[customerId,id]);
+  return row?{id:row.id,customerId:row.customer_id,direction:row.direction,from:row.from_number,to:row.to_number,name:row.name,status:row.status,carrierCallId:row.carrier_call_id}:null;
+}
+async function findCallByCarrier(carrierCallId){
+  if(!carrierCallId) return null;
+  const row=usePostgres?(await pgQuery("SELECT * FROM calls WHERE carrier_call_id=$1 OR id=$1 ORDER BY created_at DESC LIMIT 1",[carrierCallId])).rows[0]:sqlRow("SELECT * FROM calls WHERE carrier_call_id=? OR id=? ORDER BY created_at DESC LIMIT 1",[carrierCallId,carrierCallId]);
+  return row?{id:row.id,customerId:row.customer_id,direction:row.direction,from:row.from_number,to:row.to_number,name:row.name,status:row.status,carrierCallId:row.carrier_call_id}:null;
+}
+async function updateCallDisposition(customerId,id,disposition){
+  const now=new Date().toISOString();
+  if(usePostgres) await pgQuery("UPDATE calls SET outcome=$1,status='completed',updated_at=$2 WHERE customer_id=$3 AND id=$4",[disposition,now,customerId,id]);
+  else sqlRun("UPDATE calls SET outcome=?,status='completed',updated_at=? WHERE customer_id=? AND id=?",[disposition,now,customerId,id]);
+  return getCall(customerId,id);
+}
+function toRecording(r){return r?{id:r.id,customerId:r.customer_id,callId:r.call_id,carrierCallId:r.carrier_call_id,recordingId:r.recording_id,url:r.url,format:r.format,channels:r.channels,durationSeconds:r.duration_seconds,status:r.status,createdAt:r.created_at}:null;}
+async function saveRecording(customerId, rec){
+  const now=new Date().toISOString(); const id=rec.id||newId("rec");
+  const vals=[id,customerId,rec.callId||null,rec.carrierCallId||null,rec.recordingId||id,rec.url||null,rec.format||null,rec.channels?String(rec.channels):null,rec.durationSeconds||0,rec.status||"saved",now,now];
+  if(usePostgres) await pgQuery("INSERT INTO recordings (id,customer_id,call_id,carrier_call_id,recording_id,url,format,channels,duration_seconds,status,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (recording_id) DO UPDATE SET url=EXCLUDED.url,format=EXCLUDED.format,duration_seconds=EXCLUDED.duration_seconds,status=EXCLUDED.status,updated_at=EXCLUDED.updated_at",vals);
+  else sqlRun("INSERT INTO recordings (id,customer_id,call_id,carrier_call_id,recording_id,url,format,channels,duration_seconds,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(recording_id) DO UPDATE SET url=excluded.url,format=excluded.format,duration_seconds=excluded.duration_seconds,status=excluded.status,updated_at=excluded.updated_at",vals);
+  const row=usePostgres?(await pgQuery("SELECT * FROM recordings WHERE recording_id=$1",[vals[4]])).rows[0]:sqlRow("SELECT * FROM recordings WHERE recording_id=?",[vals[4]]);
+  return toRecording(row);
+}
+async function listRecordings(customerId){
+  const rows=usePostgres?(await pgQuery("SELECT * FROM recordings WHERE customer_id=$1 ORDER BY created_at DESC",[customerId])).rows:sqlRows("SELECT * FROM recordings WHERE customer_id=? ORDER BY created_at DESC",[customerId]);
+  return rows.map(toRecording);
+}
+async function getRecording(customerId,id){
+  const row=usePostgres?(await pgQuery("SELECT * FROM recordings WHERE customer_id=$1 AND id=$2",[customerId,id])).rows[0]:sqlRow("SELECT * FROM recordings WHERE customer_id=? AND id=?",[customerId,id]);
+  return toRecording(row);
+}
 // --- referrals ------------------------------------------------------------
 function toReferralCode(row) {
   if (!row) return null;
@@ -614,7 +651,7 @@ module.exports = {
   createUser, findUserByEmail, getUserById, listUsers, updateUserSubscription,
   listAgents, createAgent, getAgent, updateAgent, deleteAgent,
   createOrder, findOrderBySessionId, findOrderById, ordersForCustomer, allOrders, updateOrder,
-  listLeads, addLead, logCall, listCalls, createLeadPageIdempotent, listLeadPages, findLeadPageByCall,
+  listLeads, addLead, logCall, listCalls, getCall, findCallByCarrier, updateCallDisposition, saveRecording, listRecordings, getRecording, createLeadPageIdempotent, listLeadPages, findLeadPageByCall,
   getSetting, setSetting,
   recordVisit, visitsSince, createContact, countContactsSince, countUsersSince,
   createReferralCode, findReferralCode, listReferralCodes, setReferralCodeActive,
