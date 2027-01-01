@@ -411,6 +411,20 @@ async function t(name, fn) {
     assert.equal((home.match(/box-separator/g)||[]).length,4,"box logo between each topbar button");
     for(const x of ["VOX_MODE","/owner","/app","/login","stationCheck","enterApp","APP_PAGES"]) assert.ok(js.includes(x),x);
   });
+
+  await t("home videos: 3x3 scrollable box, nine clips, poster on every clip", () => {
+    const home=fs.readFileSync("public/index.html","utf8"), css=fs.readFileSync("public/styles.css","utf8");
+    assert.ok(home.includes('class="vox-video-box"') && home.includes('class="vox-video-grid"'));
+    assert.ok(css.includes('grid-template-columns:repeat(3,minmax(0,1fr))'));
+    assert.ok(css.includes('overflow-y:auto'));
+    const posters=[...home.matchAll(/poster="\/(vox-poster-[^"]+\.jpg)"/g)].map(m=>m[1]);
+    assert.strictEqual(posters.length,9,"nine poster images");
+    for(const poster of posters) assert.ok(fs.existsSync("public/"+poster),poster);
+    for(const clip of ["vox-clip-incoming.mp4","vox-clip-disposition.mp4","vox-clip-recordings.mp4","vox-clip-supervisor.mp4","vox-clip-salesman.mp4","vox-dialer-demo.mp4","vox-clip-ai-dial.mp4","vox-clip-pricing.mp4","vox-clip-referral.mp4"]) {
+      assert.ok(home.includes('/'+clip),clip); assert.ok(fs.existsSync("public/"+clip),clip+" file");
+    }
+    assert.strictEqual((home.match(/preload="none"/g)||[]).length>=9,true,"lazy video loading");
+  });
   fs.unlinkSync(process.env.SQLITE_FILE);
   console.log("\n" + passed + " tests passed");
 })().catch((e) => { console.error(e); process.exit(1); });

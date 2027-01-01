@@ -80,3 +80,13 @@ nav.topbar .box-logo{width:34px;height:34px;filter:drop-shadow(0 0 7px rgba(225,
 @media(max-width:640px){nav.topbar{gap:4px;padding:8px 6px}nav.topbar .topbar-btn{font-size:12px;padding:10px 2px;border-radius:8px}nav.topbar .box-logo{width:21px;height:21px}}
 body:not([data-vox-mode="app"]) nav.topbar button{display:none}
 body[data-vox-mode="app"] nav.topbar [data-sales-nav],body[data-vox-mode="owner"] nav.topbar{display:none}
+
+/* Ron Jan 1: home videos in a 3x3 scrollable box, poster image on every clip. */
+#vox-video-card{padding-bottom:12px}
+.vox-video-box{max-height:min(78vh,760px);overflow-y:auto;overflow-x:hidden;padding:10px;border:1px solid var(--gold);border-radius:12px;background:#080808;scrollbar-color:var(--red) #1a1a1a;scrollbar-width:thin}
+.vox-video-box::-webkit-scrollbar{width:10px}.vox-video-box::-webkit-scrollbar-track{background:#1a1a1a}.vox-video-box::-webkit-scrollbar-thumb{background:var(--red);border-radius:8px}
+.vox-video-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.vox-clip{margin:0;min-width:0}
+.vox-clip video{display:block;width:100%;aspect-ratio:16/9;object-fit:cover;background:#111;border:1px solid #333;border-radius:10px}
+.vox-clip figcaption{padding:7px 2px 2px;color:#fff;font-size:13px;font-weight:700;line-height:1.25;text-align:center}
+@media(max-width:640px){.vox-video-box{max-height:72vh;padding:7px}.vox-video-grid{gap:7px}.vox-clip figcaption{font-size:10px;padding-top:5px}}
